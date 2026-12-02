@@ -626,8 +626,9 @@ final class PortManager: NSObject, ObservableObject {
 
     /// Syncs the package index, then re-checks what's outdated.
     func syncAndCheck() async {
-        guard await admin("Updating the MacPorts index…", "\(Self.portPath) -N selfupdate") else { return }
+        guard isInstalled, await beginAction("Updating the MacPorts index…") else { return }
         defer { busyMessage = nil }
+        guard await runAdminCommand("\(Self.portPath) -N selfupdate") else { return }
         markSynced()
         await refreshAfterAction()
         notice = "MacPorts index updated."
@@ -635,44 +636,44 @@ final class PortManager: NSObject, ObservableObject {
 
     /// Syncs and upgrades everything in one password prompt.
     func upgradeAll() async {
-        let command = "\(Self.portPath) -N selfupdate && \(Self.portPath) -N upgrade outdated and not \(Codex.portName)"
-        guard await admin("Upgrading MacPorts packages…", command) else {
-            await refresh()
-            return
-        }
+        guard isInstalled, await beginAction("Upgrading MacPorts packages…") else { return }
         defer { busyMessage = nil }
-        markSynced()
+        let command = "\(Self.portPath) -N selfupdate && \(Self.portPath) -N upgrade outdated and not \(Codex.portName)"
+        let upgraded = await runAdminCommand(command)
+        if upgraded { markSynced() }
         await refreshAfterAction()
-        notice = "MacPorts upgrades finished."
-        celebrate()
+        if upgraded {
+            notice = "MacPorts upgrades finished."
+            celebrate()
+        }
     }
 
     func upgrade(_ port: OutdatedPort) async {
-        guard Self.isValidName(port.name) else { return }
-        guard await admin("Upgrading \(port.name)…", "\(Self.portPath) -N upgrade \(port.name)") else { return }
+        guard Self.isValidName(port.name), await beginAction("Upgrading \(port.name)…") else { return }
         defer { busyMessage = nil }
+        guard outdated.contains(where: { $0.name == port.name }) else {
+            notice = "\(port.name) has no update pending."
+            return
+        }
+        guard isInstalled, await runAdminCommand("\(Self.portPath) -N upgrade \(port.name)") else { return }
         await refreshAfterAction()
         notice = "\(port.name) was upgraded."
         celebrate()
     }
 
     func reclaim() async {
-        let ok = await admin("Cleaning up old versions…", "\(Self.portPath) -N reclaim")
-        if ok {
+        guard isInstalled, await beginAction("Cleaning up old versions…") else { return }
+        defer { busyMessage = nil }
+        if await runAdminCommand("\(Self.portPath) -N reclaim") {
             notice = "Cleaned up old versions and unused files."
-            busyMessage = nil
         }
     }
 
-    /// Success leaves the action reserved for its caller to finish.
-    private func admin(_ message: String, _ command: String, needsMacPorts: Bool = true) async -> Bool {
-        guard isInstalled || !needsMacPorts, await beginAction(message) else { return false }
+    /// The caller holds the action reservation through the password prompt and any follow-up check.
+    private func runAdminCommand(_ command: String) async -> Bool {
         notice = nil
         let result = await Shell.runAsAdmin(command)
-        if result.userCancelled {
-            busyMessage = nil
-            return false
-        }
+        if result.userCancelled { return false }
         appendLog(command, result.output)
         if result.succeeded {
             problem = nil
@@ -681,7 +682,6 @@ final class PortManager: NSObject, ObservableObject {
         let tail = result.output.split(separator: "\n").suffix(6).joined(separator: "\n")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         problem = tail.isEmpty ? "The command failed (exit code \(result.status))." : tail
-        busyMessage = nil
         return false
     }
 
@@ -717,19 +717,18 @@ final class PortManager: NSObject, ObservableObject {
     /// Apple Developer ID signature, then installs it (password dialog).
     func installMacPorts() async {
         guard !isInstalled, await beginAction("Checking the Command Line Tools…") else { return }
+        defer { busyMessage = nil }
         notice = nil
         problem = nil
 
         let major = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
         guard let suffix = Self.installerNames[major] else {
-            busyMessage = nil
             problem = "There's no MacPorts installer I know of for macOS \(major). Use “Get MacPorts” instead."
             return
         }
 
         if !(await Shell.run("/usr/bin/xcode-select", ["-p"]).succeeded) {
             _ = await Shell.run("/usr/bin/xcode-select", ["--install"])
-            busyMessage = nil
             problem = "MacPorts needs the Xcode Command Line Tools. Apple's installer just opened; " +
                       "press Install there, then come back and try again."
             return
@@ -768,22 +767,15 @@ final class PortManager: NSObject, ObservableObject {
                 throw InstallError("No valid published SHA256 for \(file).")
             }
 
-            busyMessage = nil
             let install = "/bin/bash -c \(Shell.quote(Self.verifiedInstallScript)) portcat \(Shell.quote(expected))"
-            let ok = await admin(
-                "Verifying and installing MacPorts \(version)…",
-                "\(install) < \(Shell.quote(pkgURL.path)) && \(Self.portPath) -N selfupdate",
-                needsMacPorts: false
-            )
-            if ok {
-                defer { busyMessage = nil }
+            busyMessage = "Verifying and installing MacPorts \(version)…"
+            if await runAdminCommand("\(install) < \(Shell.quote(pkgURL.path)) && \(Self.portPath) -N selfupdate") {
                 markSynced()
                 await refreshAfterAction()
                 notice = "MacPorts \(version) is installed. Welcome to the harbor!"
                 celebrate()
             }
         } catch {
-            busyMessage = nil
             var message = (error as? InstallError)?.message ?? error.localizedDescription
             if message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { message = "\(error)" }
             problem = "Install failed: " + message
