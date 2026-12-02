@@ -53,7 +53,7 @@ writes the migration summary, and exits with status 1.
 | `--formula NAME` | Limit the plan to named Homebrew formulae (repeatable). With `--uninstall-brew`, clean up orphaned dependencies separately. |
 | `--yes` | Skip the confirmation prompt |
 | `--no-banner` | Skip the startup banner (`NO_COLOR=1` also turns off colors) |
-| `--out DIR` | Where backups and the log go (default `~/brew2port-<timestamp>`) |
+| `--out DIR` | Create a new `run-*` subfolder in DIR for backups and logs. By default, each run gets a dated folder in your home directory. |
 
 ### When a formula has no match
 
@@ -85,6 +85,9 @@ Run this every week or two after migrating:
 ./brew2port.sh --checkup          # asks before upgrading
 ./brew2port.sh --checkup --yes    # upgrade without asking
 ```
+
+If the outdated-port check fails, the summary reports the count as `unknown`
+and the command exits with status 1.
 
 It updates MacPorts and its package index, runs `port diagnose`, lists outdated ports and offers to upgrade them, checks your `PATH`, then prints a short summary. If MacPorts isn't installed yet it offers to install it, and it doesn't need Homebrew.
 

@@ -682,8 +682,15 @@ final class PortManager: NSObject, ObservableObject {
             clear
             cd "$HOME"
             BREW2PORT_FROM_PORTCAT=1 /bin/bash \(command)
+            migration_status=$?
             echo
-            read -r -p "All done. Press Enter to close this window… " _
+            if [ "$migration_status" -eq 0 ]; then
+                echo "Migration finished successfully."
+            else
+                echo "Migration ended with exit code $migration_status. See the output above for details."
+            fi
+            read -r -p "Press Enter to close this window… " _
+            exit "$migration_status"
             """
             try runInTerminal("brew2port.command", body)
             clearNoticeOnRefresh = true
