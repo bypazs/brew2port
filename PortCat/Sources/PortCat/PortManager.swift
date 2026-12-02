@@ -1,5 +1,4 @@
 import AppKit
-import CryptoKit
 import Foundation
 import ServiceManagement
 
@@ -25,6 +24,7 @@ final class PortManager: NSObject, ObservableObject {
     @Published private(set) var celebrating = false { didSet { onChange?() } }
     @Published private(set) var notice: String? = nil
     @Published private(set) var lastChecked: Date? = nil
+    @Published private(set) var portCheckFailed = false { didSet { onChange?() } }
     @Published private(set) var lastSync: Date? = UserDefaults.standard.object(forKey: PortManager.lastSyncKey) as? Date
     @Published private(set) var version = ""
     @Published private(set) var log = ""
@@ -99,6 +99,7 @@ final class PortManager: NSObject, ObservableObject {
 
     var mood: CatMood {
         if isBusy { return .running }
+        if portCheckFailed { return .sad }
         if celebrating { return .happy }
         if !isInstalled || problem != nil { return .sad }
         if updateCount > 0 { return .waving }
@@ -136,12 +137,13 @@ final class PortManager: NSObject, ObservableObject {
         await checkCodex()
         await checkExtras()
         guard isInstalled else {
-            busyMessage = nil
-            lastChecked = Date()
+            lastChecked = nil
+            portCheckFailed = false
             problem = nil
             outdated = []
             requested = []
-            onChange?()
+            version = ""
+            busyMessage = nil
             return
         }
         busyMessage = "Checking your ports…"
@@ -150,15 +152,21 @@ final class PortManager: NSObject, ObservableObject {
         async let versionResult = Shell.run(Self.portPath, ["version"])
         let (o, r, v) = await (outdatedResult, requestedResult, versionResult)
 
-        // The MacPorts codex port can't be updated reliably; Codex has its own updater.
-        outdated = Self.parseOutdated(o.output).filter { $0.name != Codex.portName }
-        requested = Self.parseNames(r.output)
-        version = v.output.components(separatedBy: ":").last?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        lastChecked = Date()
+        if r.succeeded { requested = Self.parseNames(r.output) }
+        if v.succeeded {
+            version = v.output.components(separatedBy: ":").last?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        }
+        portCheckFailed = !o.succeeded
+        if o.succeeded {
+            // The MacPorts codex port can't be updated reliably; Codex has its own updater.
+            outdated = Self.parseOutdated(o.output).filter { $0.name != Codex.portName }
+            lastChecked = Date()
+            notifyPortsIfNeeded()
+        } else {
+            appendLog("port outdated", o.output)
+        }
         busyMessage = nil
-        if !o.succeeded { appendLog("port outdated", o.output) }
-        notifyPortsIfNeeded()
     }
 
     // MARK: - Homebrew, npm and App Store updates
@@ -496,6 +504,28 @@ final class PortManager: NSObject, ObservableObject {
     private static let installerNames = [11: "11-BigSur", 12: "12-Monterey", 13: "13-Ventura",
                                          14: "14-Sonoma", 15: "15-Sequoia", 26: "26-Tahoe"]
 
+    // Keep the privileged verification in sync with install_macports in brew2port.sh.
+    private static let verifiedInstallScript = #"""
+        set -eu
+        umask 077
+        stage=$(/usr/bin/mktemp -d /private/var/root/brew2port.XXXXXXXX)
+        trap '/bin/rm -f "$stage/MacPorts.pkg"; /bin/rmdir "$stage"' EXIT
+        staged="$stage/MacPorts.pkg"
+        /bin/cat > "$staged"
+        digest=$(/usr/bin/shasum -a 256 < "$staged")
+        if [ "${digest%% *}" != "$1" ]; then
+            echo "MacPorts package SHA256 mismatch." >&2
+            exit 1
+        fi
+        if ! signature=$(LC_ALL=C /usr/sbin/pkgutil --check-signature "$staged") ||
+           ! /usr/bin/grep -Eq "^[[:space:]]*Status: signed by a developer certificate issued by Apple for distribution[[:space:]]*$" <<< "$signature" ||
+           ! /usr/bin/grep -Eq "^[[:space:]]*1\. Developer ID Installer: .* \(QTA3A3B7F3\)[[:space:]]*$" <<< "$signature"; then
+            echo "MacPorts package does not have a valid signature from the expected Developer ID team." >&2
+            exit 1
+        fi
+        /usr/sbin/installer -pkg "$staged" -target /
+        """#
+
     /// Downloads the official .pkg for this macOS, verifies its SHA256 and
     /// Apple Developer ID signature, then installs it (password dialog).
     func installMacPorts() async {
@@ -524,8 +554,10 @@ final class PortManager: NSObject, ObservableObject {
         let base = "https://github.com/macports/macports-base/releases/download/v\(version)/"
 
         do {
-            let folder = FileManager.default.temporaryDirectory.appendingPathComponent("PortCat", isDirectory: true)
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent("PortCat-\(UUID())", isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false,
+                                                    attributes: [.posixPermissions: 0o700])
+            defer { try? FileManager.default.removeItem(at: folder) }
             let pkgURL = folder.appendingPathComponent(file)
 
             busyMessage = "Downloading \(file)…"
@@ -533,36 +565,29 @@ final class PortManager: NSObject, ObservableObject {
             guard (response as? HTTPURLResponse)?.statusCode == 200 else {
                 throw InstallError("Download failed (\(file)).")
             }
-            try? FileManager.default.removeItem(at: pkgURL)
             try FileManager.default.moveItem(at: downloaded, to: pkgURL)
 
-            busyMessage = "Verifying the download…"
-            let (checksums, _) = try await URLSession.shared.data(from: URL(string: base + "MacPorts-\(version).chk.txt")!)
+            busyMessage = "Fetching the published checksum…"
+            let (checksums, checksumResponse) = try await URLSession.shared.data(from: URL(string: base + "MacPorts-\(version).chk.txt")!)
+            guard (checksumResponse as? HTTPURLResponse)?.statusCode == 200 else {
+                throw InstallError("Downloading the MacPorts checksum failed.")
+            }
             // MacPorts labels the .pkg hashes "SHA2-256(...)" and tarballs "SHA256(...)".
             let keys = ["SHA2-256(\(file))=", "SHA256(\(file))="]
             guard let line = String(decoding: checksums, as: UTF8.self)
                     .split(separator: "\n").first(where: { l in keys.contains { l.hasPrefix($0) } }),
-                  let expected = line.split(separator: " ").last.map(String.init) else {
-                throw InstallError("No published SHA256 for \(file). Not installing.")
-            }
-            let actual = SHA256.hash(data: try Data(contentsOf: pkgURL))
-                .map { String(format: "%02x", $0) }.joined()
-            guard actual == expected.lowercased() else {
-                throw InstallError("SHA256 mismatch for \(file). Not installing.")
+                  let expected = line.split(separator: " ").last.map({ $0.lowercased() }),
+                  expected.range(of: #"\A[0-9a-f]{64}\z"#, options: .regularExpression) != nil else {
+                throw InstallError("No valid published SHA256 for \(file).")
             }
 
-            let signature = await Shell.run("/usr/sbin/pkgutil", ["--check-signature", pkgURL.path])
-            guard signature.output.contains("signed by a developer certificate issued by Apple") else {
-                throw InstallError("\(file) isn't signed with an Apple Developer ID. Not installing.")
-            }
-            appendLog("verify \(file)", "SHA256 OK\n" + signature.output)
             busyMessage = nil
-
-            guard !pkgURL.path.contains("'") else { throw InstallError("Unexpected download path.") }
-            let ok = await admin("Installing MacPorts \(version)…",
-                                 "/usr/sbin/installer -pkg '\(pkgURL.path)' -target / && \(Self.portPath) -N selfupdate",
-                                 needsMacPorts: false)
-            try? FileManager.default.removeItem(at: pkgURL)
+            let install = "/bin/bash -c \(Shell.quote(Self.verifiedInstallScript)) portcat \(Shell.quote(expected))"
+            let ok = await admin(
+                "Verifying and installing MacPorts \(version)…",
+                "\(install) < \(Shell.quote(pkgURL.path)) && \(Self.portPath) -N selfupdate",
+                needsMacPorts: false
+            )
             if ok {
                 markSynced()
                 await refresh()
@@ -592,7 +617,7 @@ final class PortManager: NSObject, ObservableObject {
     /// Asks first, then runs brew2port with --uninstall-brew: it removes each
     /// Homebrew formula only after its MacPorts port is installed, and keeps
     /// anything with no match or that other formulae still need.
-    func openRemoval() {
+    func openRemoval(_ formulae: [String]) {
         let alert = NSAlert()
         alert.messageText = "Remove the old Homebrew copies?"
         alert.informativeText = """
@@ -607,22 +632,29 @@ final class PortManager: NSObject, ObservableObject {
         alert.addButton(withTitle: "Cancel")
         NSApp.activate(ignoringOtherApps: true)
         guard alert.runModal() == .alertFirstButtonReturn else { return }
-        openMigration(removeHomebrewCopies: true)
+        openMigration(formulae: formulae, removeHomebrewCopies: true)
     }
 
     /// Opens Terminal and runs the bundled brew2port.sh, which shows the plan
     /// and asks before changing anything.
-    func openMigration(removeHomebrewCopies: Bool = false) {
+    func openMigration(formulae: [String]? = nil, removeHomebrewCopies: Bool = false) {
+        if let formulae, formulae.isEmpty { return }
         guard let script = Bundle.main.path(forResource: "brew2port", ofType: "sh") else {
             problem = "brew2port.sh isn't bundled in this build. Rebuild with build-app.sh from the brew2port folder."
             return
         }
         do {
+            var arguments = [script, "--apply"]
+            if removeHomebrewCopies { arguments.append("--uninstall-brew") }
+            for formula in formulae ?? [] {
+                arguments += ["--formula", formula]
+            }
+            let command = arguments.map(Shell.quote).joined(separator: " ")
             let body = """
             #!/bin/bash
             clear
             cd "$HOME"
-            BREW2PORT_FROM_PORTCAT=1 bash '\(script)' --apply\(removeHomebrewCopies ? " --uninstall-brew" : "")
+            BREW2PORT_FROM_PORTCAT=1 /bin/bash \(command)
             echo
             read -r -p "All done. Press Enter to close this window… " _
             """

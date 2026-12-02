@@ -19,6 +19,7 @@ APPLY=0
 UNINSTALL_BREW=0
 ASSUME_YES=0
 MAP_FILE=""
+FORMULAE=()
 SHOW_BANNER=1
 CHECKUP=0
 OUT_SET=0
@@ -87,6 +88,7 @@ Usage: ./brew2port.sh [options]
   --map FILE         Your own name overrides, one per line:
                        <brew-name> <port-name>
                      Use "-" as the port name to skip a formula.
+  --formula NAME     Limit the plan to this Homebrew formula (repeatable).
   --yes              Don't ask for confirmation.
   --no-banner        Skip the banner (NO_COLOR=1 also disables colors).
   --out DIR          Where to write backups and logs
@@ -94,8 +96,9 @@ Usage: ./brew2port.sh [options]
   -h, --help         Show this help.
   -v, --version      Show version.
 
-If MacPorts isn't installed, it offers to download the official .pkg for
-your macOS version, verify its SHA256 and Apple signature, and install it.
+With --apply or --checkup, if MacPorts isn't installed, brew2port can download
+the official .pkg for your macOS version and verify its SHA256 and Developer ID
+signature before installing it.
 
 Casks (GUI apps) are listed but not migrated; apps already in
 /Applications keep working. Homebrew itself is never uninstalled.
@@ -110,6 +113,7 @@ while [ $# -gt 0 ]; do
     --no-banner) SHOW_BANNER=0 ;;
     --checkup) CHECKUP=1 ;;
     --map) shift; [ $# -gt 0 ] || die "--map needs a file"; MAP_FILE="$1" ;;
+    --formula) shift; [ $# -gt 0 ] && [ -n "$1" ] || die "--formula needs a name"; FORMULAE+=("$1") ;;
     --out) shift; [ $# -gt 0 ] || die "--out needs a directory"; OUT_DIR="$1"; OUT_SET=1 ;;
     -h|--help) usage; exit 0 ;;
     -v|--version) echo "brew2port ${VERSION}"; exit 0 ;;
@@ -146,7 +150,7 @@ fi
 
 # ---------- MacPorts: find it, or offer to install it ----------
 install_macports() {
-  local major name ver file base pkg chk want got
+  local major name ver file base pkg want
 
   major="$(sw_vers -productVersion | cut -d. -f1)"
   case "$major" in
@@ -161,7 +165,7 @@ install_macports() {
     die "Finish the Command Line Tools install, then run brew2port again."
   fi
 
-  ver="$(curl -fsSLI -o /dev/null -w '%{url_effective}' \
+  ver="$(curl --disable --proto-redir '=https' -fsSLI -o /dev/null -w '%{url_effective}' \
           https://github.com/macports/macports-base/releases/latest 2>>"$LOG" |
          sed -n 's#.*/tag/v\([0-9][0-9.]*\)$#\1#p')"
   [ -n "$ver" ] || ver="$MACPORTS_FALLBACK"
@@ -169,28 +173,39 @@ install_macports() {
   file="MacPorts-${ver}-${name}.pkg"
   base="https://github.com/macports/macports-base/releases/download/v${ver}"
   pkg="$OUT_DIR/$file"
-  chk="$OUT_DIR/MacPorts-${ver}.chk.txt"
 
   info "Downloading $file"
-  curl -fL --progress-bar -o "$pkg" "$base/$file" || die "Download failed: $base/$file"
-  curl -fsSL -o "$chk" "$base/MacPorts-${ver}.chk.txt" 2>>"$LOG" || die "Couldn't download the checksum file"
-
+  curl --disable --proto-redir '=https' -fL --progress-bar -o "$pkg" "$base/$file" || die "Download failed: $base/$file"
   # MacPorts labels .pkg hashes "SHA2-256(...)" (tarballs use "SHA256(...)")
-  want="$(awk -v a="SHA2-256($file)=" -v b="SHA256($file)=" \
-          'index($0, a) == 1 || index($0, b) == 1 { print $2; exit }' "$chk")"
-  got="$(shasum -a 256 "$pkg" | awk '{print $1}')"
-  [ -n "$want" ] || die "No SHA256 for $file in the checksum file — not installing."
-  [ "$want" = "$got" ] || die "SHA256 mismatch for $file — not installing. (expected $want, got $got)"
-  ok "Checksum verified"
-
-  if pkgutil --check-signature "$pkg" 2>>"$LOG" | grep -q "signed by a developer certificate issued by Apple"; then
-    ok "Apple Developer ID signature verified"
-  else
-    die "$file is not signed with an Apple Developer ID — not installing."
-  fi
+  want="$(set -o pipefail
+    curl --disable --proto-redir '=https' -fsSL "$base/MacPorts-${ver}.chk.txt" 2>>"$LOG" |
+      awk -v a="SHA2-256($file)=" -v b="SHA256($file)=" \
+        '(!found && (index($0, a) == 1 || index($0, b) == 1)) { print tolower($2); found = 1 }'
+  )" || die "Couldn't download the checksum file (see $LOG)"
+  [[ "$want" =~ ^[0-9a-f]{64}$ ]] || die "No valid SHA256 for $file in the checksum file — not installing."
 
   info "Installing MacPorts $ver (asks for your password)…"
-  sudo installer -pkg "$pkg" -target / >>"$LOG" 2>&1 || die "MacPorts installer failed (see $LOG)"
+  # Keep this privileged verification in sync with PortManager.verifiedInstallScript.
+  /usr/bin/sudo /bin/bash -c '
+    set -eu
+    umask 077
+    stage=$(/usr/bin/mktemp -d /private/var/root/brew2port.XXXXXXXX)
+    trap '\''/bin/rm -f "$stage/MacPorts.pkg"; /bin/rmdir "$stage"'\'' EXIT
+    staged="$stage/MacPorts.pkg"
+    /bin/cat > "$staged"
+    digest=$(/usr/bin/shasum -a 256 < "$staged")
+    if [ "${digest%% *}" != "$1" ]; then
+      echo "MacPorts package SHA256 mismatch." >&2
+      exit 1
+    fi
+    if ! signature=$(LC_ALL=C /usr/sbin/pkgutil --check-signature "$staged") ||
+       ! /usr/bin/grep -Eq "^[[:space:]]*Status: signed by a developer certificate issued by Apple for distribution[[:space:]]*$" <<< "$signature" ||
+       ! /usr/bin/grep -Eq "^[[:space:]]*1\. Developer ID Installer: .* \(QTA3A3B7F3\)[[:space:]]*$" <<< "$signature"; then
+      echo "MacPorts package does not have a valid signature from the expected Developer ID team." >&2
+      exit 1
+    fi
+    /usr/sbin/installer -pkg "$staged" -target /
+  ' brew2port "$want" < "$pkg" >>"$LOG" 2>&1 || die "MacPorts installer failed (see $LOG)"
 
   PATH="/opt/local/bin:/opt/local/sbin:$PATH"; export PATH
   hash -r
@@ -208,10 +223,13 @@ fi
 
 if ! command -v port >/dev/null 2>&1; then
   warn "MacPorts isn't installed yet."
+  if [ "$APPLY" -eq 0 ] && [ "$CHECKUP" -eq 0 ]; then
+    die "A migration plan needs the MacPorts index. Install MacPorts first, or run with --apply."
+  fi
   if [ "$ASSUME_YES" -eq 1 ]; then
     install_macports
   elif { : </dev/tty; } 2>/dev/null; then
-    printf 'Download and install MacPorts now? (checksum + signature are verified first) [y/N] '
+    printf 'Download and install MacPorts now? (verified before installation) [y/N] '
     read -r answer </dev/tty || answer=""
     case "$answer" in
       y|Y|yes|YES) install_macports ;;
@@ -399,7 +417,15 @@ leaves="$(brew leaves --installed-on-request 2>>"$LOG")" || die "brew leaves fai
 [ -n "$leaves" ] || die "No formulae installed on request — nothing to migrate."
 
 n_ok=0; n_missing=0; n_skip=0; n_ext=0; ext_notes=""
-for full in $leaves; do
+while IFS= read -r full; do
+  [ -n "$full" ] || continue
+  if [ "${FORMULAE[0]+set}" = set ]; then
+    selected=0
+    for formula in "${FORMULAE[@]}"; do
+      if [ "$formula" = "$full" ]; then selected=1; break; fi
+    done
+    [ "$selected" -eq 1 ] || continue
+  fi
   short="${full##*/}"          # supabase/tap/supabase -> supabase
   target=""; status=""
 
@@ -432,7 +458,7 @@ for full in $leaves; do
     skip)    n_skip=$((n_skip+1)) ;;
     external) n_ext=$((n_ext+1)) ;;
   esac
-done
+done <<< "$leaves"
 
 # ---------- step 3: show the plan ----------
 say ""
@@ -480,8 +506,8 @@ say "${C_DIM}Plan saved to $PLAN${C_OFF}"
 if [ "$APPLY" -eq 0 ]; then
   say ""
   info "Dry run only — nothing was changed.  (・ω・)ゞ"
-  say "   Review the plan, then run:  ./brew2port.sh --apply"
-  say "   To also remove the Homebrew copies:  ./brew2port.sh --apply --uninstall-brew"
+  say "   Review the plan, then rerun with the same options plus --apply."
+  say "   To also remove the Homebrew copies, add --uninstall-brew."
   exit 0
 fi
 
@@ -545,9 +571,10 @@ while IFS=$'\t' read -r b p s; do
 done < <(tail -n +2 "$PLAN")
 
 # Removing formulae leaves their dependencies behind (often build tools that
-# Homebrew pulled in to compile from source on Intel). Clean up the orphans.
+# Homebrew pulled in to compile from source on Intel). Only clean these up
+# when running a full migration, since autoremove considers all formulae.
 orphans=""
-if [ "$UNINSTALL_BREW" -eq 1 ]; then
+if [ "$UNINSTALL_BREW" -eq 1 ] && [ "${FORMULAE[0]+set}" != set ]; then
   orphans="$(brew autoremove --dry-run 2>>"$LOG" | grep -v '^==>' | tr '\n' ' ' | sed 's/  */ /g; s/ $//')"
   if [ -n "$orphans" ]; then
     info "Removing leftover Homebrew dependencies nothing needs anymore…"

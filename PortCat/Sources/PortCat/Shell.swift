@@ -12,6 +12,10 @@ struct CommandResult: Sendable {
 enum Shell {
     static let searchPath = "/opt/local/bin:/opt/local/sbin:/usr/bin:/bin:/usr/sbin:/sbin"
 
+    static func quote(_ argument: String) -> String {
+        "'" + argument.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
     /// Runs a program without a shell (no quoting issues) off the main thread.
     static func run(_ executable: String, _ arguments: [String],
                     extraEnv: [String: String] = [:]) async -> CommandResult {
@@ -49,12 +53,11 @@ enum Shell {
     /// every time (it may reuse the password for a few minutes).
     /// Only pass commands built from fixed strings and validated port names.
     static func runAsAdmin(_ command: String) async -> CommandResult {
-        let escaped = "\(command) 2>&1"
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
         let script = """
-        do shell script "\(escaped)" with prompt "PortCat needs your password to run MacPorts." with administrator privileges
+        on run argv
+            do shell script (item 1 of argv) with prompt "PortCat needs your password to run MacPorts." with administrator privileges
+        end run
         """
-        return await run("/usr/bin/osascript", ["-e", script])
+        return await run("/usr/bin/osascript", ["-e", script, "\(command) 2>&1"])
     }
 }
