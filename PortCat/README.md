@@ -9,8 +9,9 @@ The cat's pose tells you how your ports are doing at a glance:
 | Cat | Meaning |
 |---|---|
 | Curled up, breathing softly with a floating z | Everything is up to date |
-| Bouncing through a run cycle | Checking, syncing or upgrading |
-| Waving and blinking, with a number | That many ports are outdated |
+| Looking up and flicking an ear | Checking for updates |
+| Bouncing through a run cycle | Running an action such as installing or upgrading |
+| Raising a paw beside a number | That many updates are available. The cat waves twice when it finds a new one |
 | Ears down, with a little tear | MacPorts is missing or something needs a look |
 | Jumping with sparkles | An upgrade just finished |
 
@@ -33,7 +34,9 @@ The gear menu at the bottom lets you choose which sources the cat checks (for ex
 
 Homebrew itself is never uninstalled, since it can't be reinstalled on Intel Macs.
 
-It checks for outdated ports (and a newer Codex, if you have it) on its own every 3 hours and whenever you open it. When something new turns up it sends a macOS notification with an **Update now** / **Upgrade all** button, once per new version. macOS asks the first time whether PortCat may send notifications; you can change that later in System Settings → Notifications. Those checks don't need a password. Anything that changes your system (syncing the package list, upgrading, cleaning up) shows the standard macOS password dialog each time, and nothing runs as root in the background.
+PortCat checks at startup, every 3 hours, and when you open it more than 5 minutes after the last full check. The last results remain visible during a check. If you choose an update during that check, PortCat starts it once the check finishes. Use **Check now** for a manual check. If a source fails, its message has a **Retry** button and a **Show log** disclosure for that source.
+
+When something new turns up PortCat sends a macOS notification with an **Update now** / **Upgrade all** button, once per new version. macOS asks the first time whether PortCat may send notifications. You can change that later in System Settings → Notifications. Checks don't need a password. MacPorts actions that change the system show the standard macOS password dialog.
 
 ## Build and install
 
@@ -59,7 +62,7 @@ The app is ad-hoc signed, not notarized. Because you build it yourself it opens 
   ![PortCat in dark mode](portcat-preview-dark.gif)
 
 - The cat is original pixel art drawn for this project; the frames live in `Sources/PortCat/CatFrames.swift` as text grids, so they're easy to tweak.
-- “Check for updates” runs `port selfupdate`, which needs the password. Until you've done that once, the outdated list is based on your local package index.
+- **Refresh MacPorts index…** runs `port selfupdate`, which needs the password. **Check now** checks for updates against the local MacPorts index.
 - Log output of every command is under **Log** in the popover.
 
 If the cat makes your day a little nicer, you can [buy me a coffee ☕](https://buymeacoffee.com/bypazs).

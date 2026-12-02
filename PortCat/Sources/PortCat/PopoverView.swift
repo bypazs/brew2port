@@ -3,6 +3,7 @@ import SwiftUI
 /// The big animated cat at the top of the popover.
 struct CatView: View {
     let mood: CatMood
+    let waveStartedAt: Date?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var startedAt = Date()
     private static let frames: [CatMood: [NSImage]] = Dictionary(
@@ -11,52 +12,53 @@ struct CatView: View {
     var body: some View {
         Group {
             if let frames = Self.frames[mood], let first = frames.first {
-                if reduceMotion {
+                if reduceMotion || (mood == .waving && waveStartedAt == nil) {
                     Image(nsImage: first).interpolation(.none)
+                } else if mood == .waving, let waveStartedAt {
+                    let dates = mood.waveFrameDates(startingAt: waveStartedAt, count: frames.count)
+                    if let end = dates.last, end > Date() {
+                        TimelineView(.explicit(dates)) { context in
+                            let index = mood.frameIndex(at: context.date.timeIntervalSince(waveStartedAt),
+                                                        count: frames.count)
+                            Image(nsImage: frames[index]).interpolation(.none)
+                        }
+                    } else {
+                        Image(nsImage: first).interpolation(.none)
+                    }
                 } else {
                     TimelineView(.periodic(from: startedAt, by: 1.0 / mood.fps)) { context in
-                        let elapsed = max(0, context.date.timeIntervalSince(startedAt))
-                        let index = Int(elapsed * mood.fps) % frames.count
+                        let index = mood.frameIndex(at: context.date.timeIntervalSince(startedAt), count: frames.count)
                         Image(nsImage: frames[index]).interpolation(.none)
                     }
                 }
             }
         }
         .frame(width: 88, height: 64)
-        .accessibilityLabel(Text("PortCat is \(mood.rawValue)"))
+        .accessibilityHidden(true)
     }
 }
 
 struct PopoverView: View {
     @ObservedObject var manager: PortManager
+    @State private var shownCheckLog: UpdateSource?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             header
 
-            if manager.isBusy {
+            if manager.isBusy || manager.isChecking {
                 ProgressView().progressViewStyle(.linear)
             }
 
+            if let problem = manager.problem { problemBox(problem) }
+            if let notice = manager.notice { noticeBox(notice) }
+            checkFailures
             codexSection
-            if !manager.failedExtraSources.isEmpty {
-                let sources = manager.failedExtraSources.map(\.rawValue).joined(separator: ", ")
-                Label("Update check incomplete for \(sources). See the log below.", systemImage: "exclamationmark.triangle")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-            }
             extrasSection
 
             if !manager.isInstalled {
                 notInstalled
             } else {
-                if manager.portCheckFailed {
-                    Label("Couldn't check MacPorts updates. See the log below.", systemImage: "exclamationmark.triangle")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                }
-                if let problem = manager.problem { problemBox(problem) }
-                if let notice = manager.notice { noticeBox(notice) }
                 if !manager.outdated.isEmpty { outdatedSection }
                 staleIndexHint
                 homebrewLeftover
@@ -69,44 +71,63 @@ struct PopoverView: View {
             footer
         }
         .padding(14)
-        .frame(width: 340)
+        .frame(width: 370)
     }
 
     // MARK: Header
 
     private var header: some View {
         HStack(spacing: 12) {
-            CatView(mood: manager.mood).id(manager.mood)
+            CatView(mood: manager.mood, waveStartedAt: manager.waveStartedAt).id(manager.mood)
             VStack(alignment: .leading, spacing: 3) {
-                Text(title).font(.headline)
-                Text(subtitle).font(.callout).foregroundStyle(.secondary)
+                Text(manager.statusTitle).font(.headline)
+                if manager.isChecking && !manager.isBusy {
+                    Text("Checking for updates…")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
                 if let checked = manager.lastChecked {
-                    Text("Checked \(checked, style: .relative) ago")
+                    Text("Last successful check \(checked, format: .relative(presentation: .named))")
                         .font(.caption2)
                         .foregroundStyle(.tertiary)
                 }
+                Button("Check now") { Task { await manager.refresh() } }
+                    .controlSize(.small)
+                    .disabled(manager.isBusy || manager.isChecking)
+                    .help("Check all enabled sources for updates")
             }
             Spacer(minLength: 0)
         }
     }
 
-    private var title: String {
-        switch manager.mood {
-        case .running:  return manager.busyMessage ?? "Working…"
-        case .happy:    return "All done!"
-        case .sad:      return manager.isInstalled ? "Something needs a look" : "MacPorts not found"
-        case .waving:   return "\(manager.updateCount) update\(manager.updateCount == 1 ? "" : "s") available"
-        case .sleeping: return "All up to date"
-        }
-    }
-
-    private var subtitle: String {
-        switch manager.mood {
-        case .running:  return "Hang on, I'm on it! ε=ε=(ﾉ≧∀≦)ﾉ"
-        case .happy:    return "Otsukaresama~ (๑•̀ㅂ•́)و✧"
-        case .sad:      return manager.isInstalled ? "See below (´・ω・`)" : "I need MacPorts to work (´；ω；`)"
-        case .waving:   return "Psst! Some updates are waiting"
-        case .sleeping: return "Nothing to do… zzz (－ω－)"
+    private var checkFailures: some View {
+        ForEach(UpdateSource.allCases) { source in
+            if let details = manager.checkFailures[source] {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Label("Couldn't check \(source.rawValue)", systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(.orange)
+                        Spacer()
+                        Button("Retry \(source.rawValue)") { Task { await manager.refresh(source: source) } }
+                            .controlSize(.small)
+                            .disabled(manager.isBusy || manager.isChecking)
+                    }
+                    DisclosureGroup("Show log", isExpanded: Binding(
+                        get: { shownCheckLog == source },
+                        set: { shownCheckLog = $0 ? source : nil }
+                    )) {
+                        ScrollView {
+                            Text(details)
+                                .font(.system(.caption, design: .monospaced))
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .frame(height: 88)
+                    }
+                    .accessibilityLabel("Show \(source.rawValue) log")
+                }
+                .font(.caption)
+            }
         }
     }
 
@@ -117,14 +138,19 @@ struct PopoverView: View {
         if !manager.extras.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Text("Other apps").font(.subheadline.weight(.semibold))
+                    Text("Apps & tools").font(.subheadline.weight(.semibold))
                     Spacer()
                     if manager.extras.count > 1 {
-                        Button("Update all") { Task { await manager.updateAllExtras() } }
+                        Button("Update \(manager.extras.count) items") { Task { await manager.updateAllExtras() } }
                             .buttonStyle(.borderedProminent)
                             .controlSize(.small)
                             .disabled(manager.isBusy)
                     }
+                }
+                if manager.extras.count > 1 && manager.extras.contains(where: \.needsTerminal) {
+                    Text("Some updates open Terminal.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
                 ScrollView {
                     VStack(spacing: 4) {
@@ -136,7 +162,7 @@ struct PopoverView: View {
                                         .font(.caption).foregroundStyle(.secondary)
                                 }
                                 Spacer()
-                                Button(item.needsTerminal ? "Update…" : "Update") {
+                                Button(item.needsTerminal ? "Update in Terminal…" : "Update") {
                                     Task { await manager.updateExtra(item) }
                                 }
                                 .controlSize(.small)
@@ -162,7 +188,7 @@ struct PopoverView: View {
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Button(codex.standalone ? "Update" : "Update…") { Task { await manager.updateCodex() } }
+                    Button(codex.standalone ? "Update Codex" : "Update in Terminal…") { Task { await manager.updateCodex() } }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
                         .disabled(manager.isBusy)
@@ -182,9 +208,6 @@ struct PopoverView: View {
 
     private var notInstalled: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if let problem = manager.problem { problemBox(problem) }
-            if let notice = manager.notice { noticeBox(notice) }
-
             Text("MacPorts isn't installed yet. I can set it up for you:")
                 .font(.callout)
                 .fixedSize(horizontal: false, vertical: true)
@@ -204,7 +227,7 @@ struct PopoverView: View {
 
             if manager.hasHomebrew {
                 Button {
-                    manager.openMigration()
+                    Task { await manager.openMigration() }
                 } label: {
                     Label("Move my Homebrew packages…", systemImage: "shippingbox")
                         .frame(maxWidth: .infinity)
@@ -218,8 +241,6 @@ struct PopoverView: View {
 
             Link("Or install MacPorts yourself", destination: URL(string: "https://www.macports.org/install.php")!)
                 .font(.caption)
-
-            logSection
         }
     }
 
@@ -262,9 +283,9 @@ struct PopoverView: View {
                     Spacer(minLength: 0)
                 }
                 HStack {
-                    Button("Move them…") { manager.openMigration(formulae: names) }
+                    Button("Move them…") { Task { await manager.openMigration(formulae: names) } }
                         .help("Install MacPorts versions of what's still in Homebrew")
-                    Button("Remove old copies…") { manager.openRemoval(names) }
+                    Button("Remove old copies…") { Task { await manager.openRemoval(names) } }
                         .help("Remove the listed Homebrew copies after their MacPorts versions are installed")
                     Button("Keep in Homebrew") { manager.keepInHomebrew(names) }
                         .help("Some tools have no MacPorts port. Keep them in Homebrew and stop reminding me.")
@@ -321,9 +342,9 @@ struct PopoverView: View {
     private var outdatedSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text("Outdated").font(.subheadline.weight(.semibold))
+                Text("MacPorts · \(manager.outdated.count)").font(.subheadline.weight(.semibold))
                 Spacer()
-                Button("Upgrade all") { Task { await manager.upgradeAll() } }
+                Button("Upgrade all ports…") { Task { await manager.upgradeAll() } }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
                     .disabled(manager.isBusy)
@@ -338,7 +359,7 @@ struct PopoverView: View {
                                     .font(.caption).foregroundStyle(.secondary)
                             }
                             Spacer()
-                            Button("Upgrade") { Task { await manager.upgrade(port) } }
+                            Button("Upgrade…") { Task { await manager.upgrade(port) } }
                                 .controlSize(.small)
                                 .disabled(manager.isBusy)
                         }
@@ -353,8 +374,8 @@ struct PopoverView: View {
     private var staleIndexHint: some View {
         if manager.lastSync == nil || (manager.indexAgeDays ?? 0) >= 3 {
             Text(manager.lastSync == nil
-                 ? "Tip: press “Check for updates” so I know about the newest versions."
-                 : "Package list is \(manager.indexAgeDays ?? 0) days old. Press “Check for updates”.")
+                 ? "Refresh the MacPorts index to check against the latest package list."
+                 : "The MacPorts index is \(manager.indexAgeDays ?? 0) days old.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -377,7 +398,7 @@ struct PopoverView: View {
 
     private var actions: some View {
         HStack {
-            Button("Check for updates") { Task { await manager.syncAndCheck() } }
+            Button("Refresh MacPorts index…") { Task { await manager.syncAndCheck() } }
                 .help("Sync the MacPorts package list (asks for your password), then look for updates")
             Button("Diagnose") { Task { await manager.diagnose() } }
                 .help("Run port diagnose")
@@ -414,6 +435,7 @@ struct PopoverView: View {
                         Toggle(item.label, isOn: Binding(
                             get: { manager.isEnabled(item.key) },
                             set: { manager.setEnabled(item.key, $0) }))
+                            .disabled(manager.isBusy || manager.isChecking)
                     }
                 }
             }
