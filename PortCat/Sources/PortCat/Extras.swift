@@ -104,16 +104,18 @@ enum Extras {
     /// `brew outdated --json=v2`:
     /// {"formulae":[{"name","installed_versions":[..],"current_version","pinned"}],
     ///  "casks":[{"name","installed_versions":[..] or "..","current_version"}]}
-    static func parseBrew(_ json: String) -> [ExtraUpdate] {
+    static func parseBrew(_ json: String) -> [ExtraUpdate]? {
         guard let data = jsonSlice(json, open: "{", close: "}"),
-              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [] }
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let formulae = root["formulae"] as? [[String: Any]],
+              let casks = root["casks"] as? [[String: Any]] else { return nil }
 
         func versions(_ value: Any?) -> String {
             if let list = value as? [String] { return list.last ?? "?" }
             return (value as? String) ?? "?"
         }
-        func items(_ key: String, _ source: ExtraSource) -> [ExtraUpdate] {
-            (root[key] as? [[String: Any]] ?? []).compactMap { entry in
+        func items(_ entries: [[String: Any]], _ source: ExtraSource) -> [ExtraUpdate] {
+            entries.compactMap { entry in
                 guard let name = entry["name"] as? String, isValidName(name),
                       !skipped.contains(name),
                       (entry["pinned"] as? Bool) != true,
@@ -122,17 +124,17 @@ enum Extras {
                                    current: versions(entry["installed_versions"]), latest: latest)
             }
         }
-        return items("formulae", .brew) + items("casks", .brewCask)
+        return items(formulae, .brew) + items(casks, .brewCask)
     }
 
     /// `npm outdated -g --json`: {"pkg":{"current","wanted","latest","location"}}.
     /// npm exits with 1 when something is outdated, and may print warnings around the JSON.
-    static func parseNpm(_ text: String, needsAdmin: Bool = false) -> [ExtraUpdate] {
+    static func parseNpm(_ text: String, needsAdmin: Bool = false) -> [ExtraUpdate]? {
         guard let data = jsonSlice(text, open: "{", close: "}"),
-              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [] }
-        return root.compactMap { name, value -> ExtraUpdate? in
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: [String: Any]],
+              root.values.allSatisfy({ $0["latest"] is String }) else { return nil }
+        return root.compactMap { name, info -> ExtraUpdate? in
             guard isValidName(name), !skipped.contains(name),
-                  let info = value as? [String: Any],
                   let current = info["current"] as? String,
                   let latest = info["latest"] as? String,
                   current != latest else { return nil }

@@ -400,12 +400,26 @@ port_exists() {
 
 # ---------- step 1: back up ----------
 info "Backing up your Homebrew package list to $OUT_DIR"
-brew list --formula --versions >"$OUT_DIR/brew-formulae.txt" 2>>"$LOG"
-brew list --cask --versions >"$OUT_DIR/brew-casks.txt" 2>>"$LOG"
-if brew bundle dump --force --file="$OUT_DIR/Brewfile" >>"$LOG" 2>&1; then
+formula_backup=0
+bundle_backup=0
+if brew list --formula --versions >"$OUT_DIR/brew-formulae.txt" 2>>"$LOG" &&
+   [ -s "$OUT_DIR/brew-formulae.txt" ]; then
+  formula_backup=1
+else
+  warn "No usable Homebrew formula list was saved (see $LOG)"
+fi
+if ! brew list --cask --versions >"$OUT_DIR/brew-casks.txt" 2>>"$LOG"; then
+  warn "Couldn't save the Homebrew cask list (see $LOG)"
+fi
+if brew bundle dump --force --file="$OUT_DIR/Brewfile" >>"$LOG" 2>&1 &&
+   [ -s "$OUT_DIR/Brewfile" ]; then
+  bundle_backup=1
   ok "Saved Brewfile"
 else
-  warn "brew bundle dump failed (see log); plain lists were still saved"
+  warn "No usable Brewfile was saved (see $LOG)"
+fi
+if [ "$UNINSTALL_BREW" -eq 1 ] && [ "$formula_backup" -eq 0 ] && [ "$bundle_backup" -eq 0 ]; then
+  die "Homebrew removal requires a successful formula backup or Brewfile."
 fi
 
 # ---------- step 2: build the plan ----------
@@ -634,3 +648,6 @@ fi
 say ""
 say "${C_DIM}This summary is saved in $SUMMARY. Homebrew itself was not removed.${C_OFF}"
 say "${C_DIM}Saved you some time? ☕ https://buymeacoffee.com/bypazs${C_OFF}"
+if [ "$done_fail" -gt 0 ]; then
+  exit 1
+fi
