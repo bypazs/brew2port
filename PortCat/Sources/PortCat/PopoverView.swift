@@ -39,6 +39,12 @@ struct PopoverView: View {
             }
 
             codexSection
+            if !manager.failedExtraSources.isEmpty {
+                let sources = manager.failedExtraSources.map(\.rawValue).joined(separator: ", ")
+                Label("Update check incomplete for \(sources). See the log below.", systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
             extrasSection
 
             if !manager.isInstalled {
@@ -56,8 +62,8 @@ struct PopoverView: View {
                 homebrewLeftover
                 installedSection
                 actions
-                logSection
             }
+            logSection
 
             Divider()
             footer

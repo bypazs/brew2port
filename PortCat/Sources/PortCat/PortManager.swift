@@ -44,6 +44,7 @@ final class PortManager: NSObject, ObservableObject {
     private var codexLatest: (version: String, fetched: Date)?
     /// Updates from Homebrew, npm and the App Store.
     @Published private(set) var extras: [ExtraUpdate] = [] { didSet { if oldValue != extras { onChange?() } } }
+    @Published private(set) var failedExtraSources: [ExtraSource] = [] { didSet { onChange?() } }
     private var lastBrewUpdate: Date?
     private static let notifiedExtrasKey = "notifiedExtras"
     private static let disabledKey = "disabledSources"
@@ -99,7 +100,7 @@ final class PortManager: NSObject, ObservableObject {
 
     var mood: CatMood {
         if isBusy { return .running }
-        if portCheckFailed { return .sad }
+        if portCheckFailed || !failedExtraSources.isEmpty { return .sad }
         if celebrating { return .happy }
         if !isInstalled || problem != nil { return .sad }
         if updateCount > 0 { return .waving }
@@ -173,31 +174,57 @@ final class PortManager: NSObject, ObservableObject {
 
     private func checkExtras() async {
         var found: [ExtraUpdate] = []
+        var failed: Set<ExtraSource> = []
+
+        func record(_ items: [ExtraUpdate]?, for sources: [ExtraSource], command: String, result: CommandResult) {
+            if let items {
+                found += items
+            } else {
+                failed.formUnion(sources)
+                found += extras.filter { sources.contains($0.source) }
+                appendLog(command, "Update check failed (exit code \(result.status)).\n\(result.output)")
+            }
+        }
 
         if let brew = Self.brewPath, isEnabled(ExtraSource.brew.rawValue) || isEnabled(ExtraSource.brewCask.rawValue) {
+            let sources: [ExtraSource] = [.brew, .brewCask]
             // Refresh Homebrew's index now and then, otherwise "outdated" goes stale.
-            if lastBrewUpdate == nil || Date().timeIntervalSince(lastBrewUpdate!) > 6 * 3600 {
-                _ = await Shell.run(brew, ["update", "--quiet"], extraEnv: ["HOMEBREW_NO_ENV_HINTS": "1"])
-                lastBrewUpdate = Date()
+            if lastBrewUpdate.map({ Date().timeIntervalSince($0) > 6 * 3600 }) ?? true {
+                let update = await Shell.run(brew, ["update", "--quiet"], extraEnv: ["HOMEBREW_NO_ENV_HINTS": "1"])
+                if update.succeeded {
+                    lastBrewUpdate = Date()
+                } else {
+                    failed.formUnion(sources)
+                    appendLog("brew update", "Homebrew index update failed (exit code \(update.status)).\n\(update.output)")
+                }
             }
             let result = await Shell.run(brew, ["outdated", "--json=v2"], extraEnv: Self.brewEnv)
-            found += Extras.parseBrew(result.output)
+            record(result.succeeded ? Extras.parseBrew(result.output) : nil,
+                   for: sources, command: "brew outdated", result: result)
         }
         if let npm = Extras.locate("npm"), isEnabled(ExtraSource.npm.rawValue) {
-            // Exit code 1 only means "something is outdated".
             let env = Extras.environment(for: npm)
-            let prefix = await Shell.run(npm, ["prefix", "-g"], extraEnv: env).output
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            let modules = prefix + "/lib/node_modules"
-            let needsAdmin = !prefix.isEmpty && !FileManager.default.isWritableFile(atPath: modules)
-            let result = await Shell.run(npm, ["outdated", "-g", "--json"], extraEnv: env)
-            found += Extras.parseNpm(result.output, needsAdmin: needsAdmin)
+            let prefixResult = await Shell.run(npm, ["prefix", "-g"], extraEnv: env)
+            let prefix = prefixResult.output.trimmingCharacters(in: .whitespacesAndNewlines)
+            if prefixResult.succeeded, prefix.hasPrefix("/"), !prefix.contains(where: \.isNewline) {
+                let modules = prefix + "/lib/node_modules"
+                let needsAdmin = !FileManager.default.isWritableFile(atPath: modules)
+                let result = await Shell.run(npm, ["outdated", "-g", "--json"], extraEnv: env)
+                // npm reports available updates with exit code 1 and valid JSON.
+                let items = (result.succeeded || result.status == 1)
+                    ? Extras.parseNpm(result.output, needsAdmin: needsAdmin) : nil
+                record(items, for: [.npm], command: "npm outdated", result: result)
+            } else {
+                record(nil, for: [.npm], command: "npm prefix", result: prefixResult)
+            }
         }
         if let mas = Extras.locate("mas"), isEnabled(ExtraSource.appStore.rawValue) {
             let result = await Shell.run(mas, ["outdated"], extraEnv: Extras.environment(for: mas))
-            if result.succeeded { found += Extras.parseMas(result.output) }
+            record(result.succeeded ? Extras.parseMas(result.output) : nil,
+                   for: [.appStore], command: "mas outdated", result: result)
         }
         extras = found.filter { isEnabled($0.source.rawValue) }
+        failedExtraSources = ExtraSource.allCases.filter { failed.contains($0) && isEnabled($0.rawValue) }
         notifyExtrasIfNeeded()
     }
 

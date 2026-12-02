@@ -40,6 +40,10 @@ chmod +x brew2port.sh
 
 Doing step 2 first and checking your tools work before step 3 is the safest route.
 
+Removing Homebrew copies requires a successful formula list backup or Brewfile.
+If any MacPorts installation fails, brew2port keeps that formula in Homebrew,
+writes the migration summary, and exits with status 1.
+
 | Option | Meaning |
 |---|---|
 | `--apply` | Actually install the matching ports |

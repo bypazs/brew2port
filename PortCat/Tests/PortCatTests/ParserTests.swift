@@ -12,7 +12,7 @@ final class ParserTests: XCTestCase {
         XCTAssertFalse(Codex.isNewer("0.151.0-alpha.1", than: "0.151.0"))
     }
 
-    func testBrewOutdatedJSON() {
+    func testBrewOutdatedJSON() throws {
         let json = """
         {"formulae":[
           {"name":"wget","installed_versions":["1.24.5"],"current_version":"1.25.0","pinned":false},
@@ -20,25 +20,29 @@ final class ParserTests: XCTestCase {
           {"name":"codex","installed_versions":["0.1"],"current_version":"0.2","pinned":false}],
          "casks":[{"name":"visual-studio-code","installed_versions":"1.95.0","current_version":"1.96.0"}]}
         """
-        let items = Extras.parseBrew(json)
+        let items = try XCTUnwrap(Extras.parseBrew(json))
         XCTAssertEqual(items.map(\.name), ["wget", "visual-studio-code"])
         XCTAssertEqual(items[0].current, "1.24.5")
         XCTAssertEqual(items[1].source, .brewCask)
         XCTAssertTrue(items[1].needsTerminal)
-        XCTAssertEqual(Extras.parseBrew("Error: no JSON here"), [])
+        XCTAssertNil(Extras.parseBrew("Error: no JSON here"))
+        XCTAssertNil(Extras.parseBrew("{}"))
+        XCTAssertEqual(Extras.parseBrew(#"{"formulae":[],"casks":[]}"#), [])
     }
 
-    func testNpmOutdatedJSON() {
+    func testNpmOutdatedJSON() throws {
         let text = """
         npm warn something
         {"@anthropic-ai/claude-code":{"current":"2.0.1","wanted":"2.0.5","latest":"2.0.5"},
          "@openai/codex":{"current":"0.1.0","latest":"0.2.0"},
          "typescript":{"current":"5.6.0","latest":"5.7.2"}}
         """
-        let items = Extras.parseNpm(text, needsAdmin: true)
+        let items = try XCTUnwrap(Extras.parseNpm(text, needsAdmin: true))
         XCTAssertEqual(items.map(\.name), ["@anthropic-ai/claude-code", "typescript"])
         XCTAssertTrue(items.allSatisfy(\.needsTerminal))
-        XCTAssertEqual(Extras.parseNpm(""), [])
+        XCTAssertNil(Extras.parseNpm(""))
+        XCTAssertNil(Extras.parseNpm(#"{"error":{"code":"EACCES"}}"#))
+        XCTAssertEqual(Extras.parseNpm("{}"), [])
     }
 
     func testMasOutdated() {
