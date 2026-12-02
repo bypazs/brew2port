@@ -44,6 +44,11 @@ struct PopoverView: View {
             if !manager.isInstalled {
                 notInstalled
             } else {
+                if manager.portCheckFailed {
+                    Label("Couldn't check MacPorts updates. See the log below.", systemImage: "exclamationmark.triangle")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
                 if let problem = manager.problem { problemBox(problem) }
                 if let notice = manager.notice { noticeBox(notice) }
                 if !manager.outdated.isEmpty { outdatedSection }
@@ -186,7 +191,7 @@ struct PopoverView: View {
             }
             .buttonStyle(.borderedProminent)
             .disabled(manager.isBusy)
-            Text("Downloads the official installer for your macOS, checks its SHA256 and Apple signature, then asks for your password.")
+            Text("Downloads the official installer for your macOS. After you enter your password, it checks the SHA256 and developer signature before installing.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -251,10 +256,10 @@ struct PopoverView: View {
                     Spacer(minLength: 0)
                 }
                 HStack {
-                    Button("Move them…") { manager.openMigration() }
+                    Button("Move them…") { manager.openMigration(formulae: names) }
                         .help("Install MacPorts versions of what's still in Homebrew")
-                    Button("Remove old copies…") { manager.openRemoval() }
-                        .help("Remove Homebrew copies that already have a MacPorts version")
+                    Button("Remove old copies…") { manager.openRemoval(names) }
+                        .help("Remove the listed Homebrew copies after their MacPorts versions are installed")
                     Button("Keep in Homebrew") { manager.keepInHomebrew(names) }
                         .help("Some tools have no MacPorts port. Keep them in Homebrew and stop reminding me.")
                 }

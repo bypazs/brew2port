@@ -24,7 +24,7 @@ It never uninstalls Homebrew itself, and it doesn't touch casks: GUI apps you al
 - macOS on Intel (x86_64). On Apple Silicon, Homebrew is fully supported and you don't need this.
 - Homebrew still installed.
 - Xcode Command Line Tools (`xcode-select --install`).
-- MacPorts: **optional**. If it's missing, brew2port asks to install it for you: it downloads the official `.pkg` for your macOS version from the MacPorts GitHub releases, checks its SHA256 against the published checksums and its Apple Developer ID signature, and only then installs it. Prefer doing it yourself? Get it from <https://www.macports.org/install.php>.
+- MacPorts is required to preview the migration plan. With `--apply` or `--checkup`, brew2port can download and install it for you. It checks the SHA256 and the MacPorts Developer ID signature before installing. You can also get it from <https://www.macports.org/install.php>.
 
 ## Usage
 
@@ -46,6 +46,7 @@ Doing step 2 first and checking your tools work before step 3 is the safest rout
 | `--uninstall-brew` | With `--apply`: remove each Homebrew formula after its port installs |
 | `--checkup` | Health check for later (see below) |
 | `--map FILE` | Your own name overrides (see below) |
+| `--formula NAME` | Limit the plan to named Homebrew formulae (repeatable). With `--uninstall-brew`, clean up orphaned dependencies separately. |
 | `--yes` | Skip the confirmation prompt |
 | `--no-banner` | Skip the startup banner (`NO_COLOR=1` also turns off colors) |
 | `--out DIR` | Where backups and the log go (default `~/brew2port-<timestamp>`) |
