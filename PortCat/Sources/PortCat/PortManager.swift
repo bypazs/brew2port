@@ -9,6 +9,25 @@ struct OutdatedPort: Identifiable, Hashable {
     var id: String { name }
 }
 
+enum UpdateSource: String, CaseIterable, Identifiable {
+    case macPorts = "MacPorts"
+    case codex = "Codex"
+    case homebrew = "Homebrew"
+    case npm = "npm"
+    case appStore = "App Store"
+
+    var id: Self { self }
+
+    var extraSources: [ExtraSource] {
+        switch self {
+        case .homebrew: return [.brew, .brewCask]
+        case .npm: return [.npm]
+        case .appStore: return [.appStore]
+        case .macPorts, .codex: return []
+        }
+    }
+}
+
 /// Talks to MacPorts. Read-only checks run as you; anything that changes
 /// the system goes through the macOS admin password dialog.
 @MainActor
@@ -16,6 +35,7 @@ final class PortManager: NSObject, ObservableObject {
     static let portPath = "/opt/local/bin/port"
     private static let lastSyncKey = "lastSync"
     private static let autoCheckInterval: TimeInterval = 3 * 60 * 60
+    private static let openCheckInterval: TimeInterval = 5 * 60
 
     @Published private(set) var outdated: [OutdatedPort] = [] { didSet { onChange?() } }
     @Published private(set) var requested: [String] = []
@@ -24,7 +44,12 @@ final class PortManager: NSObject, ObservableObject {
     @Published private(set) var celebrating = false { didSet { onChange?() } }
     @Published private(set) var notice: String? = nil
     @Published private(set) var lastChecked: Date? = nil
-    @Published private(set) var portCheckFailed = false { didSet { onChange?() } }
+    @Published private(set) var isChecking = false { didSet { onChange?() } }
+    @Published private(set) var checkFailures: [UpdateSource: String] = [:] { didSet { onChange?() } }
+    private var checkTask: Task<Void, Never>?
+    private var lastRefreshAttempt: Date?
+    private var wave = UpdateWave()
+    var waveStartedAt: Date? { wave.startedAt }
     @Published private(set) var lastSync: Date? = UserDefaults.standard.object(forKey: PortManager.lastSyncKey) as? Date
     @Published private(set) var version = ""
     @Published private(set) var log = ""
@@ -44,12 +69,11 @@ final class PortManager: NSObject, ObservableObject {
     private var codexLatest: (version: String, fetched: Date)?
     /// Updates from Homebrew, npm and the App Store.
     @Published private(set) var extras: [ExtraUpdate] = [] { didSet { if oldValue != extras { onChange?() } } }
-    @Published private(set) var failedExtraSources: [ExtraSource] = [] { didSet { onChange?() } }
     private var lastBrewUpdate: Date?
     private static let notifiedExtrasKey = "notifiedExtras"
     private static let disabledKey = "disabledSources"
     private static let snoozeKey = "snoozedUntil"
-    static let codexKey = "Codex"
+    static let codexKey = UpdateSource.codex.rawValue
 
     /// Sources you turned off (ExtraSource raw values, or "Codex").
     @Published private(set) var disabledSources: Set<String> =
@@ -64,7 +88,10 @@ final class PortManager: NSObject, ObservableObject {
     func setEnabled(_ source: String, _ enabled: Bool) {
         if enabled { disabledSources.remove(source) } else { disabledSources.insert(source) }
         UserDefaults.standard.set(Array(disabledSources).sorted(), forKey: Self.disabledKey)
-        Task { await refresh() }
+        guard let target = UpdateSource.allCases.first(where: {
+            $0.rawValue == source || $0.extraSources.contains { $0.rawValue == source }
+        }) else { return }
+        Task { await refresh(source: target) }
     }
 
     func snoozeAlerts(days: Int = 1) {
@@ -87,6 +114,7 @@ final class PortManager: NSObject, ObservableObject {
     var onChange: (@MainActor () -> Void)?
 
     private var autoTimer: Timer?
+    private var celebrationTask: Task<Void, Never>?
 
     static let brewPath: String? = ["/usr/local/bin/brew", "/opt/homebrew/bin/brew"]
         .first { FileManager.default.isExecutableFile(atPath: $0) }
@@ -95,16 +123,25 @@ final class PortManager: NSObject, ObservableObject {
     var isInstalled: Bool { FileManager.default.isExecutableFile(atPath: Self.portPath) }
     var isBusy: Bool { busyMessage != nil }
 
-    /// Outdated ports plus Codex, if it has an update.
     var updateCount: Int { outdated.count + extras.count + (codex?.updateAvailable == true ? 1 : 0) }
+    var availableUpdatesText: String { "\(updateCount) update\(updateCount == 1 ? "" : "s") available" }
+
+    var statusTitle: String {
+        if let busyMessage { return busyMessage }
+        if celebrating { return "Done" }
+        if updateCount > 0 { return availableUpdatesText }
+        if !checkFailures.isEmpty { return "Update check incomplete" }
+        if problem != nil { return "Something needs a look" }
+        if !isInstalled { return "MacPorts not found" }
+        return lastChecked == nil ? "Ready to check" : "All up to date"
+    }
 
     var mood: CatMood {
+        if isChecking { return .checking }
         if isBusy { return .running }
-        if portCheckFailed || !failedExtraSources.isEmpty { return .sad }
         if celebrating { return .happy }
-        if !isInstalled || problem != nil { return .sad }
         if updateCount > 0 { return .waving }
-        return .sleeping
+        return !isInstalled || problem != nil || !checkFailures.isEmpty ? .sad : .sleeping
     }
 
     /// Days since the package index was last synced, if known.
@@ -130,24 +167,76 @@ final class PortManager: NSObject, ObservableObject {
 
     // MARK: - Read-only checks (no password)
 
-    func refresh() async {
-        guard !isBusy else { return }
-        if clearNoticeOnRefresh { notice = nil; clearNoticeOnRefresh = false }
-        busyMessage = "Checking for updates…"
-        await countHomebrewFormulae()
-        await checkCodex()
-        await checkExtras()
+    func refreshIfStale() async {
+        guard lastRefreshAttempt.map({ Date().timeIntervalSince($0) >= Self.openCheckInterval }) ?? true else { return }
+        await refresh()
+    }
+
+    /// A nil source checks everything. A retry updates only the selected source.
+    func refresh(source: UpdateSource? = nil) async {
+        guard !isBusy, !isChecking else { return }
+        if clearNoticeOnRefresh, source == nil {
+            notice = nil
+            clearNoticeOnRefresh = false
+        }
+        await runCheck(source: source)
+    }
+
+    private func refreshAfterAction() async {
+        busyMessage = "Checking the result…"
+        await runCheck(source: nil)
+    }
+
+    private func runCheck(source: UpdateSource?) async {
+        isChecking = true
+        let task = Task {
+            if let source {
+                await check(source)
+            } else {
+                await countHomebrewFormulae()
+                for source in UpdateSource.allCases { await check(source) }
+                lastRefreshAttempt = Date()
+                if checkFailures.isEmpty { lastChecked = lastRefreshAttempt }
+            }
+            var updates = Set(outdated.map { "MacPorts:\($0.name)@\($0.latest)" })
+            updates.formUnion(extras.map { "\($0.id)@\($0.latest)" })
+            if let codex, codex.updateAvailable, let latest = codex.latest { updates.insert("Codex@\(latest)") }
+            wave.observe(updates, at: Date())
+            if source.map({ !$0.extraSources.isEmpty }) ?? true { notifyExtrasIfNeeded() }
+            checkTask = nil
+            isChecking = false
+        }
+        checkTask = task
+        await task.value
+    }
+
+    private func check(_ source: UpdateSource) async {
+        switch source {
+        case .macPorts: await checkMacPorts()
+        case .codex: await checkCodex()
+        case .homebrew, .npm, .appStore: await checkExtras(source)
+        }
+    }
+
+    /// A click during a check reserves the next action until the package manager is free.
+    private func beginAction(_ message: String) async -> Bool {
+        guard !isBusy else { return false }
+        if let checkTask {
+            busyMessage = "Waiting for the current check…"
+            await checkTask.value
+        }
+        busyMessage = message
+        return true
+    }
+
+    private func checkMacPorts() async {
         guard isInstalled else {
-            lastChecked = nil
-            portCheckFailed = false
-            problem = nil
+            checkFailures[.macPorts] = nil
             outdated = []
             requested = []
             version = ""
-            busyMessage = nil
             return
         }
-        busyMessage = "Checking your ports…"
         async let outdatedResult = Shell.run(Self.portPath, ["-q", "outdated"])
         async let requestedResult = Shell.run(Self.portPath, ["-q", "echo", "requested"])
         async let versionResult = Shell.run(Self.portPath, ["version"])
@@ -158,74 +247,88 @@ final class PortManager: NSObject, ObservableObject {
             version = v.output.components(separatedBy: ":").last?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         }
-        portCheckFailed = !o.succeeded
         if o.succeeded {
             // The MacPorts codex port can't be updated reliably; Codex has its own updater.
             outdated = Self.parseOutdated(o.output).filter { $0.name != Codex.portName }
-            lastChecked = Date()
+            checkFailures[.macPorts] = nil
             notifyPortsIfNeeded()
         } else {
-            appendLog("port outdated", o.output)
+            checkFailures[.macPorts] = logCheckFailure("port outdated", o)
         }
-        busyMessage = nil
     }
 
     // MARK: - Homebrew, npm and App Store updates
 
-    private func checkExtras() async {
-        var found: [ExtraUpdate] = []
-        var failed: Set<ExtraSource> = []
-
-        func record(_ items: [ExtraUpdate]?, for sources: [ExtraSource], command: String, result: CommandResult) {
-            if let items {
-                found += items
-            } else {
-                failed.formUnion(sources)
-                found += extras.filter { sources.contains($0.source) }
-                appendLog(command, "Update check failed (exit code \(result.status)).\n\(result.output)")
-            }
-        }
-
-        if let brew = Self.brewPath, isEnabled(ExtraSource.brew.rawValue) || isEnabled(ExtraSource.brewCask.rawValue) {
-            let sources: [ExtraSource] = [.brew, .brewCask]
-            // Refresh Homebrew's index now and then, otherwise "outdated" goes stale.
-            if lastBrewUpdate.map({ Date().timeIntervalSince($0) > 6 * 3600 }) ?? true {
-                let update = await Shell.run(brew, ["update", "--quiet"], extraEnv: ["HOMEBREW_NO_ENV_HINTS": "1"])
-                if update.succeeded {
-                    lastBrewUpdate = Date()
-                } else {
-                    failed.formUnion(sources)
-                    appendLog("brew update", "Homebrew index update failed (exit code \(update.status)).\n\(update.output)")
+    private func checkExtras(_ source: UpdateSource) async {
+        let types = source.extraSources
+        var items: [ExtraUpdate]?
+        var errors: [String] = []
+        switch source {
+        case .homebrew:
+            if let brew = Self.brewPath, types.contains(where: { isEnabled($0.rawValue) }) {
+                // Refresh the index periodically, and retry on the next check if it fails.
+                if lastBrewUpdate.map({ Date().timeIntervalSince($0) > 6 * 3600 }) ?? true {
+                    let update = await Shell.run(brew, ["update", "--quiet"], extraEnv: ["HOMEBREW_NO_ENV_HINTS": "1"])
+                    if update.succeeded {
+                        lastBrewUpdate = Date()
+                    } else {
+                        errors.append(logCheckFailure("brew update", update))
+                    }
                 }
-            }
-            let result = await Shell.run(brew, ["outdated", "--json=v2"], extraEnv: Self.brewEnv)
-            record(result.succeeded ? Extras.parseBrew(result.output) : nil,
-                   for: sources, command: "brew outdated", result: result)
-        }
-        if let npm = Extras.locate("npm"), isEnabled(ExtraSource.npm.rawValue) {
-            let env = Extras.environment(for: npm)
-            let prefixResult = await Shell.run(npm, ["prefix", "-g"], extraEnv: env)
-            let prefix = prefixResult.output.trimmingCharacters(in: .whitespacesAndNewlines)
-            if prefixResult.succeeded, prefix.hasPrefix("/"), !prefix.contains(where: \.isNewline) {
-                let modules = prefix + "/lib/node_modules"
-                let needsAdmin = !FileManager.default.isWritableFile(atPath: modules)
-                let result = await Shell.run(npm, ["outdated", "-g", "--json"], extraEnv: env)
-                // npm reports available updates with exit code 1 and valid JSON.
-                let items = (result.succeeded || result.status == 1)
-                    ? Extras.parseNpm(result.output, needsAdmin: needsAdmin) : nil
-                record(items, for: [.npm], command: "npm outdated", result: result)
+                let result = await Shell.run(brew, ["outdated", "--json=v2"], extraEnv: Self.brewEnv)
+                items = result.succeeded ? Extras.parseBrew(result.output) : nil
+                if items == nil { errors.append(logCheckFailure("brew outdated", result)) }
             } else {
-                record(nil, for: [.npm], command: "npm prefix", result: prefixResult)
+                items = []
             }
+        case .npm:
+            if let npm = Extras.locate("npm"), isEnabled(ExtraSource.npm.rawValue) {
+                let env = Extras.environment(for: npm)
+                let prefixResult = await Shell.run(npm, ["prefix", "-g"], extraEnv: env)
+                let prefix = prefixResult.output.trimmingCharacters(in: .whitespacesAndNewlines)
+                if prefixResult.succeeded, prefix.hasPrefix("/"), !prefix.contains(where: \.isNewline) {
+                    let needsAdmin = !FileManager.default.isWritableFile(atPath: prefix + "/lib/node_modules")
+                    let result = await Shell.run(npm, ["outdated", "-g", "--json"], extraEnv: env)
+                    // npm reports available updates with exit code 1 and valid JSON.
+                    if result.succeeded || result.status == 1 {
+                        items = Extras.parseNpm(result.output, needsAdmin: needsAdmin)
+                    }
+                    if items == nil { errors.append(logCheckFailure("npm outdated", result)) }
+                } else {
+                    errors.append(logCheckFailure("npm prefix", prefixResult))
+                }
+            } else {
+                items = []
+            }
+        case .appStore:
+            if let mas = Extras.locate("mas"), isEnabled(ExtraSource.appStore.rawValue) {
+                let result = await Shell.run(mas, ["outdated"], extraEnv: Extras.environment(for: mas))
+                if result.succeeded {
+                    items = Extras.parseMas(result.output)
+                } else {
+                    errors.append(logCheckFailure("mas outdated", result))
+                }
+            } else {
+                items = []
+            }
+        case .macPorts, .codex:
+            return
         }
-        if let mas = Extras.locate("mas"), isEnabled(ExtraSource.appStore.rawValue) {
-            let result = await Shell.run(mas, ["outdated"], extraEnv: Extras.environment(for: mas))
-            record(result.succeeded ? Extras.parseMas(result.output) : nil,
-                   for: [.appStore], command: "mas outdated", result: result)
+
+        let result = items ?? extras.filter { types.contains($0.source) }
+        let updated = extras.filter { !types.contains($0.source) } + result
+        extras = ExtraSource.allCases.filter { isEnabled($0.rawValue) }.flatMap { type in
+            updated.filter { $0.source == type }
         }
-        extras = found.filter { isEnabled($0.source.rawValue) }
-        failedExtraSources = ExtraSource.allCases.filter { failed.contains($0) && isEnabled($0.rawValue) }
-        notifyExtrasIfNeeded()
+        checkFailures[source] = errors.isEmpty || !types.contains(where: { isEnabled($0.rawValue) })
+            ? nil : errors.joined(separator: "\n\n")
+    }
+
+    private func logCheckFailure(_ command: String, _ result: CommandResult) -> String {
+        let output = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
+        let summary = result.succeeded ? "Unexpected output." : "Exit code \(result.status)."
+        appendLog(command, "\(summary)\n\(output)")
+        return "$ \(command)\n\(summary)\n" + String(output.prefix(4_000))
     }
 
     /// Runs one upgrade without a shell. Returns nil if the tool or name isn't usable.
@@ -238,48 +341,66 @@ final class PortManager: NSObject, ObservableObject {
     }
 
     func updateExtra(_ item: ExtraUpdate) async {
-        guard !isBusy else { return }
-        if item.needsTerminal { openExtrasInTerminal([item]); return }
-        busyMessage = "Updating \(item.title)…"
+        guard await beginAction("Updating \(item.title)…") else { return }
+        guard let item = extras.first(where: { $0.id == item.id }) else {
+            busyMessage = nil
+            notice = "\(item.title) has no update pending."
+            return
+        }
+        if item.needsTerminal {
+            openExtrasInTerminal([item])
+            busyMessage = nil
+            return
+        }
         notice = nil
+        defer { busyMessage = nil }
         let result = await runExtra(item)
-        busyMessage = nil
         if let result, result.succeeded {
             problem = nil
-            await refresh()
+            await refreshAfterAction()
             notice = "\(item.title) is updated."
             celebrate()
         } else {
             let tail = result?.output.split(separator: "\n").suffix(6).joined(separator: "\n")
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             problem = "\(item.title) didn't update.\n" + (tail.isEmpty ? "Check the log below." : tail)
-            await refresh()
+            await refreshAfterAction()
         }
     }
 
     /// Updates everything that doesn't need a password in the background,
     /// then opens Terminal for Homebrew apps (their installers can ask for one).
     func updateAllExtras() async {
-        guard !isBusy else { return }
-        let background = extras.filter { !$0.needsTerminal }
-        let casks = extras.filter(\.needsTerminal)
+        let selectedIDs = Set(extras.map(\.id))
+        guard !selectedIDs.isEmpty, await beginAction("Updating packages…") else { return }
+        let selected = extras.filter { selectedIDs.contains($0.id) }
+        guard !selected.isEmpty else {
+            busyMessage = nil
+            notice = "These packages have no updates pending."
+            return
+        }
+        let background = selected.filter { !$0.needsTerminal }
+        let casks = selected.filter(\.needsTerminal)
+        defer { busyMessage = nil }
         var failed: [String] = []
         notice = nil
+        problem = nil
         for (index, item) in background.enumerated() {
             busyMessage = "Updating \(item.title) (\(index + 1)/\(background.count))…"
             let result = await runExtra(item)
             if result?.succeeded != true { failed.append(item.title) }
         }
-        busyMessage = nil
+        if !background.isEmpty { await refreshAfterAction() }
         if !casks.isEmpty { openExtrasInTerminal(casks) }
         if failed.isEmpty {
-            problem = nil
-            if !background.isEmpty { notice = "Updated \(background.count) package\(background.count == 1 ? "" : "s")." }
-            if !background.isEmpty { celebrate() }
+            if !background.isEmpty {
+                let finished = "Updated \(background.count) package\(background.count == 1 ? "" : "s")."
+                notice = [finished, notice].compactMap { $0 }.joined(separator: " ")
+                celebrate()
+            }
         } else {
             problem = "These didn't update: \(failed.joined(separator: ", ")). See the log below."
         }
-        await refresh()
     }
 
     private func openExtrasInTerminal(_ items: [ExtraUpdate]) {
@@ -301,7 +422,7 @@ final class PortManager: NSObject, ObservableObject {
         do {
             try runInTerminal("extras-update.command", body)
             clearNoticeOnRefresh = true
-            notice = "Updating in Terminal. When it's done, click me again to refresh."
+            notice = "Updating in Terminal. Select Check now when it finishes."
         } catch {
             problem = "Couldn't open Terminal: \(error.localizedDescription)"
         }
@@ -324,14 +445,28 @@ final class PortManager: NSObject, ObservableObject {
     // MARK: - Codex (updates through its own installer)
 
     private func checkCodex() async {
-        guard isEnabled(Self.codexKey), let path = Codex.locate() else { codex = nil; return }
-        let result = await Shell.run(path, ["--version"])
-        guard result.succeeded, let current = Codex.parseVersion(result.output) else { codex = nil; return }
-        // Ask the network at most once an hour.
-        if codexLatest == nil || Date().timeIntervalSince(codexLatest!.fetched) > 60 * 60,
-           let fresh = await Codex.latestVersion() {
-            codexLatest = (fresh, Date())
+        guard isEnabled(Self.codexKey), let path = Codex.locate() else {
+            codex = nil
+            checkFailures[.codex] = nil
+            return
         }
+        let result = await Shell.run(path, ["--version"])
+        guard result.succeeded, let current = Codex.parseVersion(result.output) else {
+            checkFailures[.codex] = logCheckFailure("codex --version", result)
+            return
+        }
+        var failure: String?
+        // Reuse a successful lookup for an hour.
+        if codexLatest.map({ Date().timeIntervalSince($0.fetched) > 60 * 60 }) ?? true {
+            if let fresh = await Codex.latestVersion() {
+                codexLatest = (fresh, Date())
+            } else {
+                let message = "Couldn't fetch the latest Codex version from the release sources."
+                appendLog("Codex release check", message)
+                failure = message
+            }
+        }
+        checkFailures[.codex] = failure
         codex = CodexStatus(path: path, current: current, latest: codexLatest?.version,
                             standalone: path == Codex.standalonePath)
         notifyCodexIfNeeded()
@@ -341,17 +476,24 @@ final class PortManager: NSObject, ObservableObject {
     /// Homebrew/npm copies open Terminal, so the installer can offer to
     /// replace them; after that, updates are one click.
     func updateCodex() async {
-        guard let current = codex, !isBusy else { return }
-        guard current.standalone else { openCodexInstaller(); return }
-
-        busyMessage = "Updating Codex…"
+        guard codex?.updateAvailable == true, await beginAction("Updating Codex…") else { return }
+        guard let current = codex, current.updateAvailable else {
+            busyMessage = nil
+            notice = "Codex has no update pending."
+            return
+        }
+        guard current.standalone else {
+            openCodexInstaller()
+            busyMessage = nil
+            return
+        }
         notice = nil
         let env = ["CODEX_NON_INTERACTIVE": "1",
                    "PATH": Codex.home + "/.local/bin:" + Shell.searchPath]
         let result = await Shell.run("/bin/bash", ["-c", "set -o pipefail; " + Codex.installCommand], extraEnv: env)
-        busyMessage = nil
         appendLog(Codex.installCommand, result.output)
         await checkCodex()
+        busyMessage = nil
         if result.succeeded, let now = codex, !now.updateAvailable {
             problem = nil
             notice = "Codex is updated to \(now.current)."
@@ -376,7 +518,7 @@ final class PortManager: NSObject, ObservableObject {
         do {
             try runInTerminal("codex-update.command", body)
             clearNoticeOnRefresh = true
-            notice = "Codex is updating in Terminal. When it's done, click me again to refresh."
+            notice = "Codex is updating in Terminal. Select Check now when it finishes."
         } catch {
             problem = "Couldn't open Terminal: \(error.localizedDescription)"
         }
@@ -430,21 +572,26 @@ final class PortManager: NSObject, ObservableObject {
     /// Removes Homebrew dependencies nothing uses anymore, then clears
     /// Homebrew's download cache. Runs as you; no password needed.
     func cleanHomebrew() async {
-        guard let brew = Self.brewPath, !isBusy, !homebrewOrphans.isEmpty else { return }
+        guard let brew = Self.brewPath, !homebrewOrphans.isEmpty,
+              await beginAction("Cleaning up Homebrew…") else { return }
+        guard !homebrewOrphans.isEmpty else {
+            busyMessage = nil
+            notice = "There are no Homebrew leftovers to clean up."
+            return
+        }
         let count = homebrewOrphans.count
-        busyMessage = "Cleaning up Homebrew…"
+        defer { busyMessage = nil }
         let removed = await Shell.run(brew, ["autoremove"], extraEnv: Self.brewEnv)
         appendLog("brew autoremove", removed.output)
         let cleaned = await Shell.run(brew, ["cleanup", "--prune=all"], extraEnv: Self.brewEnv)
         appendLog("brew cleanup --prune=all", cleaned.output)
-        busyMessage = nil
         if removed.succeeded {
             notice = "Removed \(count) leftover Homebrew package\(count == 1 ? "" : "s") and cleared its download cache."
-            await refresh()
+            await refreshAfterAction()
             celebrate()
         } else {
             problem = removed.output.split(separator: "\n").suffix(6).joined(separator: "\n")
-            await refresh()
+            await refreshAfterAction()
         }
     }
 
@@ -462,8 +609,7 @@ final class PortManager: NSObject, ObservableObject {
     }
 
     func diagnose() async {
-        guard isInstalled, !isBusy else { return }
-        busyMessage = "Running port diagnose…"
+        guard isInstalled, await beginAction("Running port diagnose…") else { return }
         let result = await Shell.run(Self.portPath, ["diagnose", "--quiet"])
         busyMessage = nil
         appendLog("port diagnose", result.output)
@@ -480,40 +626,53 @@ final class PortManager: NSObject, ObservableObject {
 
     /// Syncs the package index, then re-checks what's outdated.
     func syncAndCheck() async {
-        let ok = await admin("Updating MacPorts…", "\(Self.portPath) -N selfupdate")
-        if ok { markSynced() }
-        await refresh()
+        guard await admin("Updating the MacPorts index…", "\(Self.portPath) -N selfupdate") else { return }
+        defer { busyMessage = nil }
+        markSynced()
+        await refreshAfterAction()
+        notice = "MacPorts index updated."
     }
 
     /// Syncs and upgrades everything in one password prompt.
     func upgradeAll() async {
-        let ok = await admin("Upgrading \(outdated.count) port(s)…",
-                             "\(Self.portPath) -N selfupdate && \(Self.portPath) -N upgrade outdated and not \(Codex.portName)")
-        if ok { markSynced() }
-        await refresh()
-        if ok { celebrate() }
+        let command = "\(Self.portPath) -N selfupdate && \(Self.portPath) -N upgrade outdated and not \(Codex.portName)"
+        guard await admin("Upgrading MacPorts packages…", command) else {
+            await refresh()
+            return
+        }
+        defer { busyMessage = nil }
+        markSynced()
+        await refreshAfterAction()
+        notice = "MacPorts upgrades finished."
+        celebrate()
     }
 
     func upgrade(_ port: OutdatedPort) async {
         guard Self.isValidName(port.name) else { return }
-        let ok = await admin("Upgrading \(port.name)…", "\(Self.portPath) -N upgrade \(port.name)")
-        await refresh()
-        if ok { celebrate() }
+        guard await admin("Upgrading \(port.name)…", "\(Self.portPath) -N upgrade \(port.name)") else { return }
+        defer { busyMessage = nil }
+        await refreshAfterAction()
+        notice = "\(port.name) was upgraded."
+        celebrate()
     }
 
     func reclaim() async {
         let ok = await admin("Cleaning up old versions…", "\(Self.portPath) -N reclaim")
-        if ok { notice = "Cleaned up old versions and unused files." }
+        if ok {
+            notice = "Cleaned up old versions and unused files."
+            busyMessage = nil
+        }
     }
 
-    /// Returns true on success. Cancel in the password dialog is not an error.
+    /// Success leaves the action reserved for its caller to finish.
     private func admin(_ message: String, _ command: String, needsMacPorts: Bool = true) async -> Bool {
-        guard !isBusy, isInstalled || !needsMacPorts else { return false }
-        busyMessage = message
+        guard isInstalled || !needsMacPorts, await beginAction(message) else { return false }
         notice = nil
         let result = await Shell.runAsAdmin(command)
-        busyMessage = nil
-        if result.userCancelled { return false }
+        if result.userCancelled {
+            busyMessage = nil
+            return false
+        }
         appendLog(command, result.output)
         if result.succeeded {
             problem = nil
@@ -522,6 +681,7 @@ final class PortManager: NSObject, ObservableObject {
         let tail = result.output.split(separator: "\n").suffix(6).joined(separator: "\n")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         problem = tail.isEmpty ? "The command failed (exit code \(result.status))." : tail
+        busyMessage = nil
         return false
     }
 
@@ -556,17 +716,17 @@ final class PortManager: NSObject, ObservableObject {
     /// Downloads the official .pkg for this macOS, verifies its SHA256 and
     /// Apple Developer ID signature, then installs it (password dialog).
     func installMacPorts() async {
-        guard !isBusy, !isInstalled else { return }
+        guard !isInstalled, await beginAction("Checking the Command Line Tools…") else { return }
         notice = nil
         problem = nil
 
         let major = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
         guard let suffix = Self.installerNames[major] else {
+            busyMessage = nil
             problem = "There's no MacPorts installer I know of for macOS \(major). Use “Get MacPorts” instead."
             return
         }
 
-        busyMessage = "Checking the Command Line Tools…"
         if !(await Shell.run("/usr/bin/xcode-select", ["-p"]).succeeded) {
             _ = await Shell.run("/usr/bin/xcode-select", ["--install"])
             busyMessage = nil
@@ -616,8 +776,9 @@ final class PortManager: NSObject, ObservableObject {
                 needsMacPorts: false
             )
             if ok {
+                defer { busyMessage = nil }
                 markSynced()
-                await refresh()
+                await refreshAfterAction()
                 notice = "MacPorts \(version) is installed. Welcome to the harbor!"
                 celebrate()
             }
@@ -644,7 +805,7 @@ final class PortManager: NSObject, ObservableObject {
     /// Asks first, then runs brew2port with --uninstall-brew: it removes each
     /// Homebrew formula only after its MacPorts port is installed, and keeps
     /// anything with no match or that other formulae still need.
-    func openRemoval(_ formulae: [String]) {
+    func openRemoval(_ formulae: [String]) async {
         let alert = NSAlert()
         alert.messageText = "Remove the old Homebrew copies?"
         alert.informativeText = """
@@ -659,17 +820,19 @@ final class PortManager: NSObject, ObservableObject {
         alert.addButton(withTitle: "Cancel")
         NSApp.activate(ignoringOtherApps: true)
         guard alert.runModal() == .alertFirstButtonReturn else { return }
-        openMigration(formulae: formulae, removeHomebrewCopies: true)
+        await openMigration(formulae: formulae, removeHomebrewCopies: true)
     }
 
     /// Opens Terminal and runs the bundled brew2port.sh, which shows the plan
     /// and asks before changing anything.
-    func openMigration(formulae: [String]? = nil, removeHomebrewCopies: Bool = false) {
+    func openMigration(formulae: [String]? = nil, removeHomebrewCopies: Bool = false) async {
         if let formulae, formulae.isEmpty { return }
         guard let script = Bundle.main.path(forResource: "brew2port", ofType: "sh") else {
             problem = "brew2port.sh isn't bundled in this build. Rebuild with build-app.sh from the brew2port folder."
             return
         }
+        guard await beginAction("Opening Terminal…") else { return }
+        defer { busyMessage = nil }
         do {
             var arguments = [script, "--apply"]
             if removeHomebrewCopies { arguments.append("--uninstall-brew") }
@@ -695,8 +858,8 @@ final class PortManager: NSObject, ObservableObject {
             try runInTerminal("brew2port.command", body)
             clearNoticeOnRefresh = true
             notice = removeHomebrewCopies
-                ? "Removing old Homebrew copies in Terminal. When it's done, click me again to refresh."
-                : "brew2port is running in Terminal. When it's done, click me again to refresh."
+                ? "Removing Homebrew copies in Terminal. Select Check now when it finishes."
+                : "Migration is running in Terminal. Select Check now when it finishes."
         } catch {
             problem = "Couldn't start brew2port: \(error.localizedDescription)"
         }
@@ -728,9 +891,11 @@ final class PortManager: NSObject, ObservableObject {
     }
 
     private func celebrate() {
+        celebrationTask?.cancel()
         celebrating = true
-        Task {
+        celebrationTask = Task {
             try? await Task.sleep(nanoseconds: 4_000_000_000)
+            guard !Task.isCancelled else { return }
             celebrating = false
         }
     }

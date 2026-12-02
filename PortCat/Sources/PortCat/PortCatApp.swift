@@ -23,7 +23,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var menuFrames: [CatMood: [NSImage]] = [:]
     private var animationTimer: Timer?
     private var currentMood: CatMood?
-    private var frameIndex = 0
+    private var animationStartedAt: Date?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         for mood in CatMood.allCases {
@@ -39,7 +39,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         popover.behavior = .transient
-        popover.animates = true
+        popover.animates = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         popover.contentViewController = NSHostingController(rootView: PopoverView(manager: manager))
 
         notifier.setup()
@@ -76,35 +76,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func motionPreferenceChanged(_ notification: Notification) {
+        popover.animates = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         if let currentMood { restartAnimation(for: currentMood) }
     }
 
     private func restartAnimation(for mood: CatMood) {
-        frameIndex = 0
         animationTimer?.invalidate()
         animationTimer = nil
+        animationStartedAt = mood == .waving ? manager.waveStartedAt : Date()
         showFrame()
-        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+              let startedAt = animationStartedAt,
+              let frames = menuFrames[mood], !frames.isEmpty else { return }
+        if mood == .waving, Date().timeIntervalSince(startedAt) >= mood.waveDuration(count: frames.count) {
+            return
+        }
         let timer = Timer(timeInterval: 1.0 / mood.fps, target: self,
-                          selector: #selector(nextFrame), userInfo: nil, repeats: true)
+                          selector: #selector(showFrame), userInfo: nil, repeats: true)
         RunLoop.main.add(timer, forMode: .common)   // keeps animating while menus are open
         animationTimer = timer
     }
 
-    @objc private func nextFrame() {
-        frameIndex += 1
-        showFrame()
-    }
-
-    private func showFrame() {
+    @objc private func showFrame() {
         guard let mood = currentMood, let frames = menuFrames[mood], !frames.isEmpty else { return }
-        statusItem.button?.image = frames[frameIndex % frames.count]
+        if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion, let startedAt = animationStartedAt {
+            let elapsed = Date().timeIntervalSince(startedAt)
+            statusItem.button?.image = frames[mood.frameIndex(at: elapsed, count: frames.count)]
+            if mood == .waving, elapsed >= mood.waveDuration(count: frames.count) {
+                animationTimer?.invalidate()
+                animationTimer = nil
+            }
+        } else {
+            statusItem.button?.image = frames[0]
+        }
     }
 
     private func updateBadge() {
         let count = manager.updateCount
         guard let button = statusItem?.button else { return }
-        if count > 0 && !manager.isBusy {
+        let title = manager.statusTitle
+        var status = [title]
+        if count > 0, title != manager.availableUpdatesText { status.append(manager.availableUpdatesText) }
+        if !manager.checkFailures.isEmpty, title != "Update check incomplete" {
+            status.append("Update check incomplete")
+        }
+        if manager.isChecking, !manager.isBusy { status.append("Checking for updates") }
+        let label = "PortCat — " + status.joined(separator: ", ")
+        button.toolTip = label
+        button.setAccessibilityLabel(label)
+        if count > 0 {
             button.attributedTitle = NSAttributedString(
                 string: "\(count)",
                 attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold)])
@@ -122,7 +142,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else {
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             NSApp.activate(ignoringOtherApps: true)
-            if !manager.isBusy { Task { await manager.refresh() } }
+            Task { await manager.refreshIfStale() }
         }
     }
 
