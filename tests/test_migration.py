@@ -38,12 +38,28 @@ case "$1 $2" in
   *) exit 2 ;;
 esac
 """)
-        self.mock("port", 'case "$*" in "-q info --name "*) exit 0 ;; *) exit 1 ;; esac\n')
+        self.mock("port", r"""
+case "$*" in
+  "-q info --name "*|'diagnose --quiet') exit 0 ;;
+  '-q outdated')
+    if [ "${OUTDATED_FAIL:-0}" = 1 ] || [ -f "$CALLS.upgrade-attempted" ]; then
+      echo 'simulated registry error' >&2
+      exit 1
+    fi
+    if [ "${OUTDATED_PORTS:-0}" = 1 ]; then
+      echo 'git 1.0 < 2.0'
+    fi ;;
+  'version') echo 'Version: 2.12.7' ;;
+  '-q installed active') echo 'git @1.0 (active)' ;;
+  *) exit 1 ;;
+esac
+""")
         self.mock("sudo", r"""
 printf 'sudo %s\n' "$*" >> "$CALLS"
 case "$*" in
   '-v'|'port -N selfupdate'|'port -N install wget') exit 0 ;;
   'port -N install git') [ "${INSTALL_FAIL:-0}" = 0 ] ;;
+  'port -N upgrade outdated') touch "$CALLS.upgrade-attempted"; exit 1 ;;
   *) exit 2 ;;
 esac
 """)
@@ -53,12 +69,18 @@ esac
         path.write_text("#!/bin/bash\n" + body)
         path.chmod(0o755)
 
-    def migrate(self, **env):
+    def run_cli(self, *args, **env):
         return subprocess.run(
-            ["/bin/bash", str(SCRIPT), "--no-banner", "--out", str(self.out),
-             "--apply", "--uninstall-brew", "--yes", "--formula", "git", "--formula", "wget"],
+            ["/bin/bash", str(SCRIPT), "--no-banner", "--out", str(self.out), *args],
             env=self.env | env, capture_output=True, text=True, timeout=15,
         )
+
+    def migrate(self, **env):
+        return self.run_cli("--apply", "--uninstall-brew", "--yes",
+                            "--formula", "git", "--formula", "wget", **env)
+
+    def run_folders(self):
+        return set(self.out.glob("run-*"))
 
     def test_stops_removal_when_both_backups_fail(self):
         result = self.migrate(FORMULA_FAIL="1")
@@ -77,8 +99,52 @@ esac
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertNotIn("brew uninstall git", self.calls.read_text())
         self.assertIn("brew uninstall wget", self.calls.read_text())
-        self.assertIn("git\tgit\tFAILED\tkept", (self.out / "results.tsv").read_text())
-        self.assertIn("Failed            : 1", (self.out / "summary.txt").read_text())
+        folder, = self.run_folders()
+        self.assertIn("git\tgit\tFAILED\tkept", (folder / "results.tsv").read_text())
+        self.assertIn("Failed            : 1", (folder / "summary.txt").read_text())
+
+    def test_reused_output_directory_preserves_previous_run(self):
+        self.mock("date", "echo 20261202-120000\n")
+        self.out.mkdir()
+        legacy = self.out / "brew-formulae.txt"
+        legacy.write_text("legacy 1.0\n")
+        first = self.migrate(BUNDLE_OK="1")
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        first_dir, = self.run_folders()
+        filenames = ("brew-formulae.txt", "Brewfile", "brew2port.log", "summary.txt")
+        backups = {name: (first_dir / name).read_bytes() for name in filenames}
+
+        second = self.migrate(FORMULA_FAIL="1")
+        self.assertEqual(second.returncode, 1, second.stdout + second.stderr)
+        self.assertEqual(len(self.run_folders()), 2)
+        self.assertEqual(legacy.read_text(), "legacy 1.0\n")
+        for name, contents in backups.items():
+            self.assertEqual((first_dir / name).read_bytes(), contents)
+
+    def test_checkup_reports_unknown_when_outdated_check_fails(self):
+        result = self.run_cli("--checkup", "--yes", OUTDATED_FAIL="1")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("Couldn't check for outdated ports", result.stdout)
+        self.assertNotIn("Everything is up to date", result.stdout)
+        self.assertNotIn("port -N upgrade outdated", self.calls.read_text())
+        folder, = self.run_folders()
+        self.assertRegex((folder / "summary.txt").read_text(), r"Still outdated\s+unknown")
+        self.assertIn("simulated registry error", (folder / "brew2port.log").read_text())
+
+    def test_checkup_reports_zero_after_successful_empty_result(self):
+        result = self.run_cli("--checkup", "--yes")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Everything is up to date", result.stdout)
+        folder, = self.run_folders()
+        self.assertRegex((folder / "summary.txt").read_text(), r"Still outdated\s+0")
+
+    def test_checkup_reports_unknown_when_upgrade_and_recheck_fail(self):
+        result = self.run_cli("--checkup", "--yes", OUTDATED_PORTS="1")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("Some upgrades failed", result.stdout)
+        self.assertIn("Couldn't recheck for outdated ports", result.stdout)
+        folder, = self.run_folders()
+        self.assertRegex((folder / "summary.txt").read_text(), r"Still outdated\s+unknown")
 
 
 if __name__ == "__main__":

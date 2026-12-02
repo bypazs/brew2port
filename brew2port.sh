@@ -91,8 +91,8 @@ Usage: ./brew2port.sh [options]
   --formula NAME     Limit the plan to this Homebrew formula (repeatable).
   --yes              Don't ask for confirmation.
   --no-banner        Skip the banner (NO_COLOR=1 also disables colors).
-  --out DIR          Where to write backups and logs
-                     (default: ~/brew2port-<timestamp>).
+  --out DIR          Create a new run folder inside DIR for backups and logs.
+                     By default, each run gets a dated folder in your home directory.
   -h, --help         Show this help.
   -v, --version      Show version.
 
@@ -140,9 +140,14 @@ fi
 
 banner
 
-mkdir -p "$OUT_DIR" || die "Can't create $OUT_DIR"
+if [ "$OUT_SET" -eq 1 ]; then
+  mkdir -p -- "$OUT_DIR" || die "Can't create $OUT_DIR"
+  OUT_DIR="$OUT_DIR/run-$(date +%Y%m%d-%H%M%S)"
+fi
+OUT_DIR="$(mktemp -d -- "$OUT_DIR.XXXXXXXX")" || die "Can't create a run folder for backups and logs"
 LOG="$OUT_DIR/brew2port.log"
-: >"$LOG"
+: >"$LOG" || die "Can't create the log file"
+info "Run files are saved in $OUT_DIR"
 
 if [ "$(uname -m)" = "arm64" ]; then
   warn "This is an Apple Silicon Mac. Homebrew is fully supported here — you probably don't need to migrate."
@@ -275,7 +280,7 @@ rule() { say ""; say "${C_BLU}━━━━━━━━━━━━━━━━�
 
 # ---------- --checkup mode ----------
 run_checkup() {
-  local mp_ver n_ports diag outdated n_out upgraded=0 path_ok="ok" diag_ok="ok" answer
+  local mp_ver n_ports diag outdated n_out="unknown" upgraded=0 path_ok="ok" diag_ok="ok" answer check_status=0
 
   info "MacPorts needs admin rights; you may be asked for your password."
   sudo -v || die "sudo failed"
@@ -296,12 +301,15 @@ run_checkup() {
   fi
 
   info "Checking for outdated ports…"
-  outdated="$(port -q outdated 2>>"$LOG")"
-  n_out=0
-  [ -n "$outdated" ] && n_out="$(printf '%s\n' "$outdated" | grep -c .)"
-  if [ "$n_out" -eq 0 ]; then
-    ok "Everything is up to date"
+  if outdated="$(port -q outdated 2>>"$LOG")"; then
+    n_out="$(printf '%s\n' "$outdated" | grep -c .)"
   else
+    err "Couldn't check for outdated ports (see $LOG)"
+    check_status=1
+  fi
+  if [ "$n_out" = 0 ]; then
+    ok "Everything is up to date"
+  elif [ "$check_status" -eq 0 ]; then
     warn "$n_out outdated port(s):"
     printf '%s\n' "$outdated" | sed 's/^/     /' | tee -a "$LOG"
     answer="n"
@@ -316,8 +324,13 @@ run_checkup() {
           ok "Upgraded"; upgraded="$n_out"; n_out=0
         else
           err "Some upgrades failed (see $LOG)"
-          n_out="$(port -q outdated 2>/dev/null | grep -c .)"
-          upgraded=0
+          check_status=1
+          if outdated="$(port -q outdated 2>>"$LOG")"; then
+            n_out="$(printf '%s\n' "$outdated" | grep -c .)"
+          else
+            err "Couldn't recheck for outdated ports (see $LOG)"
+            n_out="unknown"
+          fi
         fi ;;
       *) say "   Skipped. Upgrade later with:  sudo port upgrade outdated" ;;
     esac
@@ -343,10 +356,10 @@ run_checkup() {
   if command -v codex >/dev/null 2>&1; then
     say "Codex: update it with its own installer (other ways can fail):  $(external_installer codex)"
   fi
-  if [ "$n_out" -eq 0 ] && [ "$diag_ok" = "ok" ] && [ "$path_ok" = "ok" ]; then
+  if [ "$check_status" -eq 0 ] && [ "$n_out" = 0 ] && [ "$diag_ok" = "ok" ] && [ "$path_ok" = "ok" ]; then
     say ""; info "All good!  ٩(◕‿◕)۶"
   fi
-  exit 0
+  exit "$check_status"
 }
 
 [ "$CHECKUP" -eq 1 ] && run_checkup
